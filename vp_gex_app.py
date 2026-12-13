@@ -77,7 +77,8 @@ with c3:
     vp_days = st.slider("Volume profile sessions", 20, core.VP_MAX_DAYS, core.VP_DAYS, 1,
                         help="Number of sessions used to build the Volume Profile. Hourly bars "
                              "cover about the last 500 sessions (Yahoo Finance limit of 730 days); "
-                             "older sessions use daily bars.")
+                             "beyond that the profile uses daily bars (see 'Volume profile and "
+                             "clusters' below).")
 with c5:
     exp_days_long = st.number_input(
         "Expiries within (days)", 1, core.MAX_EXP_DAYS,
@@ -112,6 +113,34 @@ with st.expander("Advanced settings (windows)"):
     with a3:
         magnet_long = st.number_input("Gamma magnet, second chart (± %)", 0.25, 20.0,
                                       defaults["magnet_long"] * 100, 0.25, key=f"ml_{kind}") / 100
+
+BARS = {
+    "Auto (one bar size for the whole profile)": "auto",
+    "Mixed (1h where available, daily for older sessions)": "mixed",
+    "Daily bars only": "daily",
+}
+with st.expander("Volume profile and clusters"):
+    b1, b2, b3, b4 = st.columns([2.2, 1.3, 1.3, 1.3])
+    with b1:
+        bars_label = st.selectbox(
+            "Bars used for the profile", list(BARS.keys()),
+            help="Auto: hourly bars if they cover at least "
+                 f"{core.VP_HOURLY_MIN_COVERAGE:.0%} of the sessions, otherwise daily bars for all "
+                 "sessions, so the profile never mixes two bar sizes. Mixed: previous behaviour.")
+    with b2:
+        cl_prom = st.slider(
+            "Cluster sensitivity", 0.02, 0.25, core.VP_CLUSTER_PROMINENCE, 0.01,
+            help="Minimum prominence of a peak (share of the smoothed profile maximum). "
+                 "Lower = more, smaller clusters; higher = only the most marked ones.")
+    with b3:
+        cl_smooth = st.slider(
+            "Profile smoothing (rows)", 1, 15, core.VP_CLUSTER_SMOOTH, 2,
+            help="Moving average applied before looking for peaks. High values merge nearby clusters.")
+    with b4:
+        cl_min_share = st.slider(
+            "Show clusters with at least (% of volume)", 0, 25,
+            int(round(core.VP_CLUSTER_MIN_SHARE * 100)), 1,
+            help="Smaller clusters are left out of the chart and the table.") / 100
 
 
 # ============================================================
@@ -150,7 +179,9 @@ if run:
         try:
             with st.spinner(f"Downloading data and running the analysis for {inst['name']}..."):
                 res = core.analyze(inst, vp_days=vp_days, exp_days_long=exp_days_long,
-                                   layout=LAYOUTS[layout_label])
+                                   layout=LAYOUTS[layout_label], vp_bars=BARS[bars_label],
+                                   cluster_params=dict(prominence=cl_prom, smooth=cl_smooth,
+                                                       min_share=cl_min_share))
             for ch in res["charts"]:
                 ch["png"] = fig_to_png(ch.pop("fig"))
             st.session_state["result"] = res
@@ -225,6 +256,25 @@ else:
             st.dataframe(tbl.style.format({c: "{:.2f}" for c in tbl.columns}),
                          hide_index=True, width="stretch")
 
+    shown = res.get("clusters_shown") or []
+    if shown:
+        st.markdown(f"**Volume clusters ({len(shown)})**")
+        ct = pd.DataFrame({
+            "Cluster": [f"C{i + 1}" for i in range(len(shown))],
+            "Lower tail": [c["va_low"] for c in shown],
+            "Local POC": [c["poc"] for c in shown],
+            "Upper tail": [c["va_high"] for c in shown],
+            "Range from": [c["price_min"] for c in shown],
+            "Range to": [c["price_max"] for c in shown],
+            "Volume share": [c["volume_share"] for c in shown],
+        }).iloc[::-1]  # prezzi piu' alti in alto, come nel grafico
+        fmt = {c: "{:.2f}" for c in ct.columns if c not in ("Cluster", "Volume share")}
+        fmt["Volume share"] = "{:.1%}"
+        st.dataframe(ct.style.format(fmt), hide_index=True, width="stretch")
+        n_all = len(res.get("clusters") or [])
+        if n_all > len(shown):
+            st.caption(f"{n_all - len(shown)} smaller cluster(s) below the display threshold are not shown.")
+
     with st.expander("Methodology notes"):
         fut_note = (
             f"- **Futures**: the volume profile uses the unadjusted continuous series `{inst['vp_ticker']}` "
@@ -238,10 +288,17 @@ else:
             "approximation, also for American options).\n"
         )
         st.markdown(
-            f"- **Volume profile**: last {ctx['vp_days']} sessions ({ctx['vp_src']}), {core.VP_ROWS} rows; "
-            "hourly bars where available, daily bars for sessions older than the ~730 days of hourly "
-            "history Yahoo Finance provides (or when hourly data are missing). Each bar's volume is "
-            "split across the rows it spans. 70% value area around the POC.\n"
+            f"- **Volume profile**: last {ctx['vp_days']} sessions ({ctx['vp_src']}), {core.VP_ROWS} rows. "
+            "Hourly bars cover the ~730 days of history Yahoo Finance provides; in Auto mode, if they "
+            "don't cover almost all sessions the whole profile uses daily bars. Each bar's volume is "
+            "spread over the rows it spans in proportion to the part of its range in each row "
+            "(uniform volume within the bar), so every bar counts exactly its volume. "
+            "70% value area around the POC.\n"
+            "- **Volume clusters**: peaks of the smoothed profile; boundaries at the low-volume valleys "
+            "between peaks; for each cluster the tails are the "
+            f"{core.VP_CLUSTER_LOWER:.0%} and {core.VP_CLUSTER_UPPER:.0%} percentiles of its own "
+            "cumulative volume, with its local POC and share of total volume. The valleys between "
+            "clusters are low-volume nodes where price tends to move faster.\n"
             "- **GEX**: open interest and implied volatility from Massive; gamma recomputed at the current "
             "spot; dealer long call / short put convention; values in $ per 1% move.\n"
             "- **Expiries**: until 4:00 pm ET the reference is today's expiry, afterwards the next one "
