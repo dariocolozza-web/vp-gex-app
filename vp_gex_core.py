@@ -48,11 +48,17 @@ MASSIVE_API_KEY = os.environ.get("MASSIVE_API_KEY", "")
 MASSIVE_BASE_URL = "https://api.massive.com"
 
 VP_DAYS = 62               # sedute nel volume profile (default)
+VP_MIN_DAYS = 1            # minimo delle sedute selezionabili per il volume profile
 VP_MAX_DAYS = 750          # massimo delle sedute selezionabili per il volume profile
 VP_ROWS = 200              # righe del profilo (come nel Volume Profile Analyzer)
 HOURLY_MAX_DAYS = 728      # yfinance fornisce barre 1h solo per gli ultimi 730 giorni di calendario
 VP_USE_HOURLY = True       # False equivale a VP_BARS = "daily" (compatibilita' con le versioni precedenti)
 VP_MIN_BARS_PER_SESSION = 4  # sedute con meno barre orarie di queste -> barra daily
+                             # (per 5m/15m la soglia equivalente in ore: 48 e 16 barre)
+# Profili brevi, modalita' "auto": barre piu' fini (yfinance le da' per gli ultimi 60 giorni).
+# (fino a N sedute, intervallo); se non coprono le sedute si passa a 1h, poi a daily.
+VP_FINE_BARS = [(20, "5m"), (40, "15m")]
+INTRADAY_MAX_DAYS = {"1h": 728, "15m": 59, "5m": 59}
 # Barre usate per il profilo:
 #   "auto"  : barre 1h se coprono almeno VP_HOURLY_MIN_COVERAGE delle sedute (le poche
 #             sedute senza orarie entrano con la barra daily); altrimenti barre daily
@@ -282,18 +288,18 @@ def load_live_yf(ticker):
     return float(h["Close"].iloc[-1]) if not h.empty else np.nan
 
 
-def load_hourly(ticker, days=180):
+def load_hourly(ticker, days=180, interval="1h"):
     """
-    Barre 1h degli ultimi `days` giorni di calendario (yfinance le fornisce al massimo
-    per gli ultimi 730 giorni, quindi days e' limitato a HOURLY_MAX_DAYS);
-    per le azioni solo sessione regolare.
+    Barre intraday (default 1h) degli ultimi `days` giorni di calendario. yfinance le
+    fornisce per gli ultimi 730 giorni (1h) o 60 giorni (5m, 15m): days e' limitato a
+    INTRADAY_MAX_DAYS. Per le azioni solo sessione regolare.
     """
-    days = int(min(days, HOURLY_MAX_DAYS))
+    days = int(min(days, INTRADAY_MAX_DAYS.get(interval, HOURLY_MAX_DAYS)))
     start = (datetime.now(ET) - timedelta(days=days)).date()
     try:
-        h = yf.Ticker(ticker).history(start=start.isoformat(), interval="1h")
+        h = yf.Ticker(ticker).history(start=start.isoformat(), interval=interval)
     except Exception as e:
-        print(f"[yfinance] barre orarie {ticker} non disponibili ({e})")
+        print(f"[yfinance] barre {interval} {ticker} non disponibili ({e})")
         return pd.DataFrame()
     if h.empty:
         return h
@@ -468,17 +474,42 @@ def main_clusters(clusters, min_share=None, max_n=8):
     return sorted(keep, key=lambda c: c["price_min"])
 
 
+def _intraday_for_sessions(inst, sessions, vp_days, interval):
+    """
+    Barre `interval` delle sedute richieste e sedute coperte. Una seduta e' coperta se ha
+    almeno l'equivalente di VP_MIN_BARS_PER_SESSION ore di barre; la seduta in corso con
+    almeno una barra (subito dopo l'apertura ne ha poche, ma valgono piu' della sua barra
+    daily parziale). La prima seduta scaricata e' esclusa perche' puo' essere parziale.
+    """
+    minutes = {"1h": 60, "15m": 15, "5m": 5}[interval]
+    min_bars = int(np.ceil(VP_MIN_BARS_PER_SESSION * 60 / minutes))
+    # giorni di calendario necessari: ~7/5 per i weekend, piu' festivita' e margine
+    bars = load_hourly(inst["vp_ticker"], int(np.ceil(vp_days * 1.5)) + 10, interval=interval)
+    if bars is None or bars.empty:
+        return pd.DataFrame(), pd.DatetimeIndex([])
+    bars = add_session_date(bars)
+    first_dl = bars["session"].min()
+    bars = bars[(bars["Volume"] > 0) & bars["session"].isin(sessions) & (bars["session"] > first_dl)]
+    counts = bars.groupby("session").size()
+    ok = counts >= min_bars
+    if len(counts) and counts.index.max() == sessions[-1]:
+        ok.iloc[-1] = counts.iloc[-1] >= 1
+    covered = pd.DatetimeIndex(counts[ok].index)
+    return bars[bars["session"].isin(covered)], covered
+
+
 def volume_profile_for(inst, vp_days=None, bars_mode=None):
     """
-    Profilo delle ultime vp_days sedute (fino a VP_MAX_DAYS).
+    Profilo delle ultime vp_days sedute (da VP_MIN_DAYS a VP_MAX_DAYS).
     bars_mode (default VP_BARS):
-      "auto"  - barre 1h se coprono almeno VP_HOURLY_MIN_COVERAGE delle sedute,
-                altrimenti barre daily per tutte (oltre i ~730 giorni di calendario
-                delle orarie di yfinance, circa 500 sedute, il profilo e' tutto daily);
+      "auto"  - la barra piu' fine che copre almeno VP_HOURLY_MIN_COVERAGE delle sedute:
+                5m fino a 20 sedute, 15m fino a 40 (VP_FINE_BARS), poi 1h, altrimenti daily
+                per tutte (oltre i ~730 giorni delle orarie di yfinance, circa 500 sedute).
+                Le poche sedute non coperte entrano con la barra daily;
       "mixed" - 1h dove disponibili, daily per le sedute piu' vecchie;
       "daily" - solo barre daily.
     """
-    vp_days = int(min(vp_days or VP_DAYS, VP_MAX_DAYS))
+    vp_days = int(min(max(vp_days or VP_DAYS, VP_MIN_DAYS), VP_MAX_DAYS))
     mode = (bars_mode or VP_BARS) if VP_USE_HOURLY else "daily"
     if mode not in ("auto", "mixed", "daily"):
         raise ValueError(f"bars_mode must be 'auto', 'mixed' or 'daily', not {mode!r}")
@@ -488,40 +519,36 @@ def volume_profile_for(inst, vp_days=None, bars_mode=None):
     daily = daily[daily["Volume"] > 0]
     sessions = daily.index[-vp_days:]
 
-    hourly_ok = pd.DatetimeIndex([])
-    hourly = pd.DataFrame()
-    if mode != "daily":
-        # giorni di calendario necessari: ~7/5 per i weekend, piu' festivita' e margine
-        hourly = load_hourly(inst["vp_ticker"], int(np.ceil(vp_days * 1.5)) + 10)
-        if not hourly.empty:
-            hourly = add_session_date(hourly)
-            first_dl = hourly["session"].min()   # prima seduta scaricata: puo' essere parziale
-            hourly = hourly[(hourly["Volume"] > 0) & hourly["session"].isin(sessions)
-                            & (hourly["session"] > first_dl)]
-            counts = hourly.groupby("session").size()
-            hourly_ok = pd.DatetimeIndex(counts[counts >= VP_MIN_BARS_PER_SESSION].index)
-            hourly = hourly[hourly["session"].isin(hourly_ok)]
+    if mode == "auto":
+        candidates = [iv for n, iv in VP_FINE_BARS if vp_days <= n][:1] + ["1h"]
+    elif mode == "mixed":
+        candidates = ["1h"]
+    else:
+        candidates = []
 
-    coverage = len(hourly_ok) / len(sessions) if len(sessions) else 0.0
-    note = ""
-    if mode == "auto" and len(hourly_ok) and coverage < VP_HOURLY_MIN_COVERAGE:
-        # orarie su troppe poche sedute: tutto daily, per non mescolare le granularita'
-        note = f" (hourly covers only {coverage:.0%} of sessions)"
-        print(f"[VP {inst['name']}] barre 1h solo su {coverage:.0%} delle sedute: profilo su barre daily")
-        hourly_ok, hourly = pd.DatetimeIndex([]), pd.DataFrame()
+    intra, covered, interval, note = pd.DataFrame(), pd.DatetimeIndex([]), None, ""
+    for iv in candidates:
+        bars_iv, cov_iv = _intraday_for_sessions(inst, sessions, vp_days, iv)
+        coverage = len(cov_iv) / len(sessions) if len(sessions) else 0.0
+        if mode == "mixed" or coverage >= VP_HOURLY_MIN_COVERAGE:
+            intra, covered, interval = bars_iv, cov_iv, iv
+            break
+        if len(cov_iv):
+            note = f" ({iv} bars cover only {coverage:.0%} of sessions)"
+            print(f"[VP {inst['name']}] barre {iv} solo su {coverage:.0%} delle sedute")
 
-    daily_sessions = sessions.difference(hourly_ok)
-    n_h, n_d = len(hourly), len(daily_sessions)
+    daily_sessions = sessions.difference(covered)
+    n_h, n_d = len(intra), len(daily_sessions)
     cols = ["Open", "High", "Low", "Close", "Volume"]
     if n_h and n_d:
-        bars = pd.concat([daily.loc[daily_sessions, cols], hourly[cols]], ignore_index=True)
-        src = f"1h bars ({n_h}) + daily bars ({n_d} sessions)"
-        print(f"[VP {inst['name']}] {len(hourly_ok)} sedute su barre 1h, {n_d} su barre daily")
+        bars = pd.concat([daily.loc[daily_sessions, cols], intra[cols]], ignore_index=True)
+        src = f"{interval} bars ({n_h}) + daily bars ({n_d} sessions)"
+        print(f"[VP {inst['name']}] {len(covered)} sedute su barre {interval}, {n_d} su barre daily")
     elif n_h:
-        bars, src = hourly[cols], f"1h bars ({n_h})"
+        bars, src = intra[cols], f"{interval} bars ({n_h})"
     else:
         bars = daily.loc[sessions, cols]
-        src = "daily bars" + (note or (" (hourly unavailable)" if mode != "daily" else ""))
+        src = "daily bars" + (note or (" (intraday unavailable)" if mode != "daily" else ""))
 
     edges, vol = build_volume_profile(bars, VP_ROWS)
     poc, val, vah = value_area(edges, vol, VALUE_AREA_PCT)
@@ -828,7 +855,8 @@ def make_chart(vp, gex, ctx, label, exps, layout=None, zoom=None):
     a_out, a_in = (0.18, 0.35) if overlay else (0.25, 0.50)
     ax.barh(mids[~in_va], vnorm[~in_va], height=row_h * 0.9, color="steelblue", alpha=a_out)
     ax.barh(mids[in_va], vnorm[in_va], height=row_h * 0.9, color="steelblue", alpha=a_in)
-    vp_txt = f"{norm_txt} ({ctx['vp_days']} sessions, {ctx['vp_src']}, {VP_ROWS} rows)"
+    n_s = ctx["vp_days"]
+    vp_txt = f"{norm_txt} ({n_s} session{'s' if n_s != 1 else ''}, {ctx['vp_src']}, {VP_ROWS} rows)"
     ax.set_ylabel(f"{name} price") if axp is None else axp.set_ylabel(f"{name} price")
     clusters = ctx.get("clusters") or []
     if overlay:
@@ -1109,7 +1137,7 @@ def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, l
     Le figure matplotlib restano aperte: chi chiama le chiude con plt.close().
     """
     now = now or datetime.now(ET)
-    vp_days = int(min(vp_days or VP_DAYS, VP_MAX_DAYS))
+    vp_days = int(min(max(vp_days or VP_DAYS, VP_MIN_DAYS), VP_MAX_DAYS))
     n_long = int(n_exp_long or N_EXP_LONG)
     days_long = min(int(exp_days_long), MAX_EXP_DAYS) if exp_days_long else None
     if days_long:

@@ -74,11 +74,11 @@ with c2:
         help="Yahoo Finance ticker; it must have US-listed options.",
     )
 with c3:
-    vp_days = st.slider("Volume profile sessions", 20, core.VP_MAX_DAYS, core.VP_DAYS, 1,
-                        help="Number of sessions used to build the Volume Profile. Hourly bars "
-                             "cover about the last 500 sessions (Yahoo Finance limit of 730 days); "
-                             "beyond that the profile uses daily bars (see 'Volume profile and "
-                             "clusters' below).")
+    vp_days = st.slider("Volume profile sessions", core.VP_MIN_DAYS, core.VP_MAX_DAYS, core.VP_DAYS, 1,
+                        help="Number of sessions used to build the Volume Profile. In Auto mode: "
+                             "5-minute bars up to 20 sessions, 15-minute bars up to 40, hourly bars "
+                             "up to about 500 sessions (Yahoo Finance limits: 60 days for 5m/15m, "
+                             "730 days for 1h), daily bars beyond that.")
 with c5:
     exp_days_long = st.number_input(
         "Expiries within (days)", 1, core.MAX_EXP_DAYS,
@@ -115,7 +115,7 @@ with st.expander("Advanced settings (windows)"):
                                       defaults["magnet_long"] * 100, 0.25, key=f"ml_{kind}") / 100
 
 BARS = {
-    "Auto (one bar size for the whole profile)": "auto",
+    "Auto (finest bar size that covers all sessions)": "auto",
     "Mixed (1h where available, daily for older sessions)": "mixed",
     "Daily bars only": "daily",
 }
@@ -124,9 +124,10 @@ with st.expander("Volume profile and clusters"):
     with b1:
         bars_label = st.selectbox(
             "Bars used for the profile", list(BARS.keys()),
-            help="Auto: hourly bars if they cover at least "
-                 f"{core.VP_HOURLY_MIN_COVERAGE:.0%} of the sessions, otherwise daily bars for all "
-                 "sessions, so the profile never mixes two bar sizes. Mixed: previous behaviour.")
+            help="Auto: 5m bars up to 20 sessions, 15m up to 40, then 1h, as long as they cover at "
+                 f"least {core.VP_HOURLY_MIN_COVERAGE:.0%} of the sessions; otherwise the next bar size, "
+                 "and daily bars for all sessions as a last resort, so the profile never mixes two bar "
+                 "sizes. Mixed: previous behaviour (1h + daily).")
     with b2:
         cl_prom = st.slider(
             "Cluster sensitivity", 0.02, 0.25, core.VP_CLUSTER_PROMINENCE, 0.01,
@@ -348,8 +349,10 @@ else:
         )
         st.markdown(
             f"- **Volume profile**: last {ctx['vp_days']} sessions ({ctx['vp_src']}), {core.VP_ROWS} rows. "
-            "Hourly bars cover the ~730 days of history Yahoo Finance provides; in Auto mode, if they "
-            "don't cover almost all sessions the whole profile uses daily bars. Each bar's volume is "
+            "In Auto mode the profile uses 5-minute bars up to 20 sessions, 15-minute bars up to 40 and "
+            "hourly bars beyond (Yahoo Finance keeps 60 days of 5m/15m and ~730 days of 1h history); if a "
+            "bar size doesn't cover almost all sessions the next one is used, down to daily bars. "
+            "With one session the price panel is hidden. Each bar's volume is "
             "spread over the rows it spans in proportion to the part of its range in each row "
             "(uniform volume within the bar), so every bar counts exactly its volume. "
             "70% value area around the POC.\n"
