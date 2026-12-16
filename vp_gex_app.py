@@ -73,12 +73,35 @@ with c2:
         placeholder="e.g. GLD, SPY" if kind == "ETF" else "e.g. NVDA, AAPL",
         help="Yahoo Finance ticker; it must have US-listed options.",
     )
+
+# Sedute del profilo: slider e casella numerica sincronizzati (il valore si puo' anche scrivere)
+for _k in ("vp_days_sl", "vp_days_num"):
+    st.session_state.setdefault(_k, core.VP_DAYS)
+
+
+def _vp_from_slider():
+    st.session_state["vp_days_num"] = st.session_state["vp_days_sl"]
+
+
+def _vp_from_number():
+    st.session_state["vp_days_sl"] = st.session_state["vp_days_num"]
+
+
 with c3:
-    vp_days = st.slider("Volume profile sessions", core.VP_MIN_DAYS, core.VP_MAX_DAYS, core.VP_DAYS, 1,
-                        help="Number of sessions used to build the Volume Profile. In Auto mode: "
-                             "5-minute bars up to 20 sessions, 15-minute bars up to 40, hourly bars "
-                             "up to about 500 sessions (Yahoo Finance limits: 60 days for 5m/15m, "
-                             "730 days for 1h), daily bars beyond that.")
+    s3a, s3b = st.columns([3, 1.2])
+    with s3a:
+        st.slider("Volume profile sessions", core.VP_MIN_DAYS, core.VP_MAX_DAYS, step=1,
+                  key="vp_days_sl", on_change=_vp_from_slider,
+                  help="Number of sessions used to build the Volume Profile. In Auto mode: "
+                       "5-minute bars up to 20 sessions, 15-minute bars up to 40, hourly bars "
+                       "up to about 500 sessions (Yahoo Finance limits: 60 days for 5m/15m, "
+                       "730 days for 1h), daily bars beyond that.")
+    with s3b:
+        st.number_input("Sessions", core.VP_MIN_DAYS, core.VP_MAX_DAYS, step=1, key="vp_days_num",
+                        on_change=_vp_from_number,
+                        help=f"Type the number of sessions ({core.VP_MIN_DAYS}-{core.VP_MAX_DAYS}); "
+                             "the slider follows.")
+vp_days = int(st.session_state["vp_days_sl"])
 with c5:
     exp_days_long = st.number_input(
         "Expiries within (days)", 1, core.MAX_EXP_DAYS,
