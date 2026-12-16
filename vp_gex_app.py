@@ -181,10 +181,13 @@ if run:
                 res = core.analyze(inst, vp_days=vp_days, exp_days_long=exp_days_long,
                                    layout=LAYOUTS[layout_label], vp_bars=BARS[bars_label],
                                    cluster_params=dict(prominence=cl_prom, smooth=cl_smooth,
-                                                       min_share=cl_min_share))
+                                                       min_share=cl_min_share),
+                                   zoom_charts=False)  # lo zoom lo disegna l'app, con i suoi controlli
             for ch in res["charts"]:
                 ch["png"] = fig_to_png(ch.pop("fig"))
             st.session_state["result"] = res
+            st.session_state["result_id"] = st.session_state.get("result_id", 0) + 1
+            st.session_state["zoom_png"] = {}
             st.session_state["inst"] = inst
             st.session_state["exp_days_used"] = exp_days_long
         except Exception as e:
@@ -229,6 +232,54 @@ else:
         m4.metric("Spot used for GEX", f"{px['spot']:.2f}", help=px["spot_src"])
     m5.metric("Market state", res["state"], f"ref. expiry {res['ref_date']:%b %d}", delta_color="off")
 
+    # --- Controlli dello zoom: il grafico zoom si ridisegna dai dati gia' scaricati
+    rid = st.session_state.get("result_id", 0)
+    auto_win = {ch["tag"]: core.zoom_window(core.chart_gex(ch), ctx) for ch in res["charts"]}
+    strikes_all = np.concatenate([ch["by_strike"].index.values for ch in res["charts"]]) + px["basis"]
+    full_lo = float(min(edges[0], strikes_all.min(), ctx["price"]["Low"].min(), px["last"]))
+    full_hi = float(max(edges[-1], strikes_all.max(), ctx["price"]["High"].max(), px["last"]))
+    raw_step = (full_hi - full_lo) / 500
+    zstep = float(10 ** np.floor(np.log10(raw_step))) if raw_step > 0 else 0.01
+    ZMODES = ["GEX zone (auto)", "± % around last price", "Custom range"]
+    with st.expander("Price zoom (zoomed chart)", expanded=True):
+        z1, z2, z3, z4 = st.columns([1.6, 2.4, 1.3, 1.3])
+        with z1:
+            zmode = st.radio("Zoom window", ZMODES, key=f"zmode_{rid}",
+                             help="GEX zone: last price, gamma flip, call/put walls, magnet and the most "
+                                  "significant strikes, with a small margin. Each tab uses its own strikes.")
+        with z2:
+            if zmode == ZMODES[1]:
+                zpct = st.slider("± % around last price", 0.5, 20.0, 3.0, 0.25, key=f"zpct_{rid}") / 100
+            elif zmode == ZMODES[2]:
+                d_lo, d_hi = auto_win[res["charts"][-1]["tag"]]
+                zrange = st.slider("Price range", full_lo, full_hi,
+                                   (max(full_lo, d_lo), min(full_hi, d_hi)), zstep, key=f"zrange_{rid}")
+            else:
+                st.caption("The window adapts to each tab's GEX levels. Choose another mode to set it "
+                           "by hand.")
+        with z3:
+            zrenorm = st.checkbox("Rescale profile to the window", core.ZOOM_RENORM, key=f"zrn_{rid}",
+                                  help="On: the largest bar inside the window is full width, so the profile "
+                                       "near price is readable. Off: same scale as the full profile.")
+        with z4:
+            ztop = st.slider("Labelled GEX bars", 5, 40, core.ZOOM_TOP_N, 1, key=f"ztop_{rid}",
+                             help="Strikes with the largest |net GEX| inside the window, labelled with "
+                                  "strike and value.")
+
+    def zoom_png(ch):
+        if zmode == ZMODES[1]:
+            lo, hi = core.zoom_window(None, ctx, mode="pct", pct=zpct)
+        elif zmode == ZMODES[2]:
+            lo, hi = zrange
+        else:
+            lo, hi = core.zoom_window(core.chart_gex(ch), ctx, top_n=ztop)
+        key = (rid, ch["tag"], round(lo, 6), round(hi, 6), zrenorm, ztop)
+        cache = st.session_state.setdefault("zoom_png", {})
+        if key not in cache:
+            fig = core.render_chart(res, ch, zoom=dict(lo=lo, hi=hi, renorm=zrenorm, top_n=ztop))
+            cache[key] = fig_to_png(fig)
+        return cache[key]
+
     tabs = st.tabs([f"Nearest expiry ({res['charts'][0]['label'].split(', ')[1]})",
                     f"Expiries within {st.session_state.get('exp_days_used', '')} days "
                     f"({len(res['charts'][1]['exps'])}, weight 1/√(DTE+1))"])
@@ -245,10 +296,18 @@ else:
             k5.metric("Regime", ch["regime"],
                       f"net GEX {ch['by_strike']['net'].sum() / div:+.2f} $ {unit}/1%", delta_color="off")
 
-            st.image(ch["png"], width="stretch")
-            st.download_button("Download chart (PNG)", ch["png"],
-                               file_name=f"{name.lower()}_vp_gex_{ch['tag']}.png",
-                               mime="image/png", key=f"dl_{ch['tag']}")
+            v_zoom, v_full = st.tabs(["🔍 Zoom on price", "Full profile"])
+            with v_zoom:
+                zpng = zoom_png(ch)
+                st.image(zpng, width="stretch")
+                st.download_button("Download zoomed chart (PNG)", zpng,
+                                   file_name=f"{name.lower()}_vp_gex_{ch['tag']}_zoom.png",
+                                   mime="image/png", key=f"dlz_{ch['tag']}")
+            with v_full:
+                st.image(ch["png"], width="stretch")
+                st.download_button("Download chart (PNG)", ch["png"],
+                                   file_name=f"{name.lower()}_vp_gex_{ch['tag']}.png",
+                                   mime="image/png", key=f"dl_{ch['tag']}")
             st.caption("Expiries: " + ", ".join(e.strftime("%d %b %Y") for e in ch["exps"]))
 
             st.markdown("**Strikes with the largest GEX**")
@@ -299,6 +358,9 @@ else:
             f"{core.VP_CLUSTER_LOWER:.0%} and {core.VP_CLUSTER_UPPER:.0%} percentiles of its own "
             "cumulative volume, with its local POC and share of total volume. The valleys between "
             "clusters are low-volume nodes where price tends to move faster.\n"
+            "- **Zoomed chart**: same data, narrower price axis. Levels outside the window are listed on "
+            "the edge with ▲/▼. The price panel shows the last "
+            f"{core.ZOOM_PRICE_SESSIONS} sessions; GEX bars are scaled to the largest bar in the window.\n"
             "- **GEX**: open interest and implied volatility from Massive; gamma recomputed at the current "
             "spot; dealer long call / short put convention; values in $ per 1% move.\n"
             "- **Expiries**: until 4:00 pm ET the reference is today's expiry, afterwards the next one "

@@ -84,6 +84,14 @@ VP_OVERLAY_WIDTH = 0.35    # overlay: larghezza massima del volume profile (quot
 GEX_OVERLAY_WIDTH = 0.60   # overlay: ampiezza totale delle barre GEX centrate (quota del grafico)
 CANDLE_MAX_SESSIONS = 150  # fino a queste sedute candele daily; oltre, linea delle chiusure + range high-low
 
+# Grafico zoom sulla zona GEX (asse dei prezzi ristretto)
+ZOOM_CHARTS = True         # analyze(): aggiunge in coda a "charts" un grafico zoom per ogni grafico GEX
+ZOOM_TOP_N = 20            # zoom: barre GEX con |net GEX| maggiore etichettate con strike e valore
+ZOOM_RENORM = True         # zoom: profilo normalizzato sul volume massimo dentro la finestra
+ZOOM_PRICE_SESSIONS = 60   # zoom: sedute mostrate nel pannello del prezzo
+ZOOM_MIN_SPAN = 0.02       # zoom automatico: ampiezza minima della finestra (quota del prezzo)
+ZOOM_PAD = 0.06            # zoom automatico: margine sopra e sotto (quota dell'ampiezza)
+
 ET = ZoneInfo("America/New_York")
 SESSION_OPEN = time(9, 30)
 SESSION_CLOSE = time(16, 0)
@@ -733,11 +741,46 @@ def _plot_price(axp, price, last):
     axp.grid(axis="y", color="lightgray", linewidth=0.5, alpha=0.6)
 
 
-def make_chart(vp, gex, ctx, label, exps, layout=None):
+def zoom_window(gex, ctx, top_n=None, mode="auto", pct=None, lo=None, hi=None):
+    """
+    Finestra di prezzo (lo, hi) per il grafico zoom, in prezzi del grafico (per i future
+    gli strike sono gia' traslati con il basis).
+      mode="auto": zona GEX = ultimo prezzo, gamma flip, call/put wall, magnet e i top_n
+                   strike con |net GEX| maggiore; ampiezza minima ZOOM_MIN_SPAN del prezzo,
+                   margine ZOOM_PAD;
+      mode="pct" : ultimo prezzo +/- pct (quota, es. 0.03);
+      mode="range": lo e hi dati.
+    """
+    last = ctx["last"]
+    if mode == "pct":
+        return last * (1 - pct), last * (1 + pct)
+    if mode == "range":
+        return (min(lo, hi), max(lo, hi))
+    by_strike, flip, call_wall, put_wall, magnet, _ = gex
+    basis = ctx["basis"]
+    top_n = ZOOM_TOP_N if top_n is None else top_n
+    top = by_strike["net"].abs().sort_values(ascending=False).index[:top_n]
+    ys = [last] + [float(k) + basis for k in top]
+    ys += [v + basis for v in (flip, call_wall, put_wall, magnet[0]) if not np.isnan(v)]
+    y_lo, y_hi = min(ys), max(ys)
+    span = y_hi - y_lo
+    min_span = last * ZOOM_MIN_SPAN
+    if span < min_span:
+        mid = (y_lo + y_hi) / 2
+        y_lo, y_hi, span = mid - min_span / 2, mid + min_span / 2, min_span
+    pad = span * ZOOM_PAD
+    return y_lo - pad, y_hi + pad
+
+
+def make_chart(vp, gex, ctx, label, exps, layout=None, zoom=None):
     """
     layout: "panel" (prezzo in un pannello a sinistra, stessa scala), "overlay" (prezzo,
     volume profile e GEX sovrapposti nello stesso riquadro) o "profile" (solo profilo + GEX).
     Default: CHART_LAYOUT, oppure "profile" se SHOW_PRICE_PANEL e' False.
+    zoom: None (profilo intero) oppure dict con lo, hi (finestra di prezzo, vedi zoom_window)
+    e facoltativi renorm (profilo normalizzato nella finestra, default ZOOM_RENORM), top_n
+    (barre GEX etichettate con strike e valore, default ZOOM_TOP_N) e price_sessions
+    (sedute nel pannello del prezzo, default ZOOM_PRICE_SESSIONS).
     """
     edges, vol, poc, val, vah = vp
     by_strike, flip, call_wall, put_wall, magnet, regime = gex
@@ -745,6 +788,12 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
     name, under = ctx["name"], ctx["under"]
 
     price = ctx.get("price")
+    if zoom:
+        z_lo, z_hi = sorted((float(zoom["lo"]), float(zoom["hi"])))
+        z_renorm = zoom.get("renorm", ZOOM_RENORM)
+        z_top = int(zoom.get("top_n", ZOOM_TOP_N))
+        if price is not None:
+            price = price.tail(int(zoom.get("price_sessions", ZOOM_PRICE_SESSIONS)))
     layout = layout or (CHART_LAYOUT if SHOW_PRICE_PANEL else "profile")
     if price is None or len(price) < 2:
         layout = "profile"
@@ -767,12 +816,19 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
     #     VP_OVERLAY_WIDTH del grafico)
     mids = (edges[:-1] + edges[1:]) / 2
     row_h = edges[1] - edges[0]
-    vnorm = vol / vol.max()
+    vref = vol.max()
+    norm_txt = "Normalized volume"
+    if zoom and z_renorm:
+        win = (edges[1:] > z_lo) & (edges[:-1] < z_hi)
+        if win.any() and vol[win].max() > 0:
+            vref = vol[win].max()
+            norm_txt = "Volume normalized to the zoom window"
+    vnorm = vol / vref
     in_va = (mids >= val) & (mids <= vah)
     a_out, a_in = (0.18, 0.35) if overlay else (0.25, 0.50)
     ax.barh(mids[~in_va], vnorm[~in_va], height=row_h * 0.9, color="steelblue", alpha=a_out)
     ax.barh(mids[in_va], vnorm[in_va], height=row_h * 0.9, color="steelblue", alpha=a_in)
-    vp_txt = f"Normalized volume ({ctx['vp_days']} sessions, {ctx['vp_src']}, {VP_ROWS} rows)"
+    vp_txt = f"{norm_txt} ({ctx['vp_days']} sessions, {ctx['vp_src']}, {VP_ROWS} rows)"
     ax.set_ylabel(f"{name} price") if axp is None else axp.set_ylabel(f"{name} price")
     clusters = ctx.get("clusters") or []
     if overlay:
@@ -800,11 +856,13 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
     strikes_px = by_strike.index.values + basis
     div, unit = gex_unit(by_strike["net"].values)
     g = by_strike["net"].values / div
-    gmax = np.abs(g).max() if len(g) and np.abs(g).max() > 0 else 1.0
+    g_in = g[(strikes_px >= z_lo) & (strikes_px <= z_hi)] if zoom else g  # zoom: scala sulla finestra
+    gmax = np.abs(g_in).max() if len(g_in) and np.abs(g_in).max() > 0 else 1.0
     step = np.median(np.diff(by_strike.index.values)) if len(by_strike) > 1 else row_h
     colors = np.where(g >= 0, "green", "red")
     edgecolors = np.where(g >= 0, "darkgreen", "darkred")
-    half = gmax / GEX_OVERLAY_WIDTH if overlay else gmax * 1.25
+    # zoom: piu' spazio ai lati per le etichette con strike e valore
+    half = gmax / GEX_OVERLAY_WIDTH if overlay else gmax * (1.7 if zoom else 1.25)
     ax2.set_xlim(-half, half)                     # zero al centro del grafico
     ax2.barh(strikes_px, g, height=step * 0.7, color=colors, alpha=GEX_BAR_ALPHA,
              edgecolor=edgecolors, linewidth=0.6)
@@ -817,30 +875,49 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
     xf = x_br / x_max
     for i, c in enumerate(clusters):
         col = VP_CLUSTER_COLORS[i % len(VP_CLUSTER_COLORS)]
-        ax2.plot([xf, xf], [c["va_low"], c["va_high"]], transform=trc, color=col, linewidth=3.5,
+        c_lo, c_hi = c["va_low"], c["va_high"]
+        if zoom:  # nello zoom: solo la parte visibile; numerazione uguale al grafico intero
+            if c_hi < z_lo or c_lo > z_hi:
+                continue
+            c_lo, c_hi = max(c_lo, z_lo), min(c_hi, z_hi)
+        ax2.plot([xf, xf], [c_lo, c_hi], transform=trc, color=col, linewidth=3.5,
                  solid_capstyle="butt")
-        ax2.plot([xf], [c["poc"]], transform=trc, marker="<", color=col, markersize=6)
-        ax2.text(xf + 0.012, (c["va_low"] + c["va_high"]) / 2, f"C{i + 1} {c['volume_share'] * 100:.0f}%",
+        if c_lo <= c["poc"] <= c_hi:
+            ax2.plot([xf], [c["poc"]], transform=trc, marker="<", color=col, markersize=6)
+        ax2.text(xf + 0.012, (c_lo + c_hi) / 2, f"C{i + 1} {c['volume_share'] * 100:.0f}%",
                  transform=trc, fontsize=7.5, color=col, fontweight="bold", va="center", ha="left",
                  bbox=dict(facecolor="white", edgecolor="none", alpha=0.75, pad=0.3))
 
-    # Etichette sugli strike con |GEX| maggiore (scarta quelle troppo vicine fra loro)
-    y_span = (max(edges[-1], strikes_px.max()) - min(edges[0], strikes_px.min())
-              if len(strikes_px) else edges[-1] - edges[0])
-    min_gap = y_span * 0.02
-    top = []
-    for k in by_strike["net"].abs().sort_values(ascending=False).index:
-        if all(abs(k - t) >= min_gap for t in top):
-            top.append(k)
-        if len(top) == TOP_N_STRIKES:
-            break
-    for k in top:
-        v = by_strike.loc[k, "net"] / div
-        txt = (f"{k:.0f} | {k + basis:.0f}" if ctx["is_future"] else fmt_strike(k))
-        c = "darkgreen" if v >= 0 else "darkred"
-        ax2.text(v + np.sign(v) * gmax * 0.02, k + basis, txt, fontsize=7.5,
-                 ha="left" if v >= 0 else "right", va="center", color=c,
-                 bbox=dict(facecolor="white", edgecolor="none", alpha=0.6, pad=0.5) if overlay else None)
+    if zoom:
+        # Zoom: i top N strike per |net GEX| dentro la finestra, con strike e valore accanto
+        # alla barra (tutti, anche se vicini: le barre adiacenti hanno gia' righe separate)
+        vis = by_strike[(strikes_px >= z_lo) & (strikes_px <= z_hi)]
+        for k in vis["net"].abs().sort_values(ascending=False).index[:z_top]:
+            v = by_strike.loc[k, "net"] / div
+            ks = (f"{k:.0f} | {k + basis:.0f}" if ctx["is_future"] else fmt_strike(k))
+            c = "darkgreen" if v >= 0 else "darkred"
+            ax2.text(v + (1 if v >= 0 else -1) * gmax * 0.02, k + basis, f"{ks}   {v:+.2f}",
+                     fontsize=7.5, ha="left" if v >= 0 else "right", va="center", color=c,
+                     fontweight="bold",
+                     bbox=dict(facecolor="white", edgecolor="none", alpha=0.7, pad=0.4))
+    else:
+        # Etichette sugli strike con |GEX| maggiore (scarta quelle troppo vicine fra loro)
+        y_span = (max(edges[-1], strikes_px.max()) - min(edges[0], strikes_px.min())
+                  if len(strikes_px) else edges[-1] - edges[0])
+        min_gap = y_span * 0.02
+        top = []
+        for k in by_strike["net"].abs().sort_values(ascending=False).index:
+            if all(abs(k - t) >= min_gap for t in top):
+                top.append(k)
+            if len(top) == TOP_N_STRIKES:
+                break
+        for k in top:
+            v = by_strike.loc[k, "net"] / div
+            txt = (f"{k:.0f} | {k + basis:.0f}" if ctx["is_future"] else fmt_strike(k))
+            c = "darkgreen" if v >= 0 else "darkred"
+            ax2.text(v + np.sign(v) * gmax * 0.02, k + basis, txt, fontsize=7.5,
+                     ha="left" if v >= 0 else "right", va="center", color=c,
+                     bbox=dict(facecolor="white", edgecolor="none", alpha=0.6, pad=0.5) if overlay else None)
 
     # --- Prezzo. Overlay: asse creato per ultimo, cosi' la linea resta sopra le barre
     if overlay:
@@ -854,12 +931,15 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
         axp.set_xlabel(f"{name} daily price ({len(price)} sessions)")
 
     # --- Range verticale
-    y_lo = min(edges[0], strikes_px.min() if len(strikes_px) else edges[0])
-    y_hi = max(edges[-1], strikes_px.max() if len(strikes_px) else edges[-1])
-    if axp is not None:  # il pannello del prezzo deve restare tutto visibile (anche l'ultimo prezzo)
-        y_lo = min(y_lo, float(price["Low"].min()), ctx["last"])
-        y_hi = max(y_hi, float(price["High"].max()), ctx["last"])
-    pad = (y_hi - y_lo) * 0.02
+    if zoom:
+        y_lo, y_hi, pad = z_lo, z_hi, 0.0
+    else:
+        y_lo = min(edges[0], strikes_px.min() if len(strikes_px) else edges[0])
+        y_hi = max(edges[-1], strikes_px.max() if len(strikes_px) else edges[-1])
+        if axp is not None:  # il pannello del prezzo deve restare tutto visibile (anche l'ultimo prezzo)
+            y_lo = min(y_lo, float(price["Low"].min()), ctx["last"])
+            y_hi = max(y_hi, float(price["High"].max()), ctx["last"])
+        pad = (y_hi - y_lo) * 0.02
     ax.set_ylim(y_lo - pad, y_hi + pad)
 
     # --- Livelli
@@ -893,8 +973,21 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
         if axp is not None:  # stessi livelli, piu' leggeri, anche sul pannello del prezzo
             axp.axhline(y, color=c, linestyle=ls, linewidth=lw * 0.6, alpha=0.6)
 
+    if zoom:
+        # livelli fuori dalla finestra: etichetta sul bordo con la direzione, senza linea
+        zl = []
+        for txt, y, c, ls, lw in levels:
+            if y > y_hi:
+                zl.append((f"▲ {txt}", y_hi, c, ls, lw))
+            elif y < y_lo:
+                zl.append((f"▼ {txt}", y_lo, c, ls, lw))
+            else:
+                zl.append((txt, y, c, ls, lw))
+        levels = zl
     ys = [l[1] for l in levels]
     ylab = _spread_labels(ys, (y_hi - y_lo + 2 * pad) * 0.032)
+    if zoom and len(ylab) and ylab.max() > y_hi:  # etichette spinte oltre il bordo alto: scala in giu'
+        ylab = ylab - (ylab.max() - y_hi)
     tr = ax.get_yaxis_transform()
     for (txt, y, c, _, _), yl in zip(levels, ylab):
         ax.annotate(txt, xy=(1.0, y), xycoords=tr, xytext=(1.02, yl), textcoords=tr,
@@ -917,6 +1010,10 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
     if overlay:
         handles.insert(0, plt.Line2D([], [], color="black", linewidth=1.2, label=f"{name} daily price"))
         fig.legend(handles=handles, loc="lower right", bbox_to_anchor=(0.99, 0.015), fontsize=9)
+    elif zoom:
+        # zoom: legenda fuori dal riquadro, in basso a destra, per non coprire le etichette GEX
+        fig.legend(handles=handles, loc="lower right", bbox_to_anchor=(0.99, 0.005), fontsize=8.5,
+                   ncol=3 if layout == "panel" else 1)
     else:
         # con i cluster la legenda si sposta a sinistra delle loro barre
         ax.legend(handles=handles, loc="lower right", fontsize=9,
@@ -927,6 +1024,10 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
     gex_name = f"{under} GEX" if ctx["is_future"] else "GEX"
     title = (f"{name} - {ctx['vp_days']}-session Volume Profile + {gex_name} ({label})\n"
              f"Expiries: {exp_txt}   |   {ctx['now'].strftime('%Y-%m-%d %H:%M')} ET")
+    if zoom:
+        title = (f"{name} - ZOOM {y_lo:.2f} - {y_hi:.2f}  |  {ctx['vp_days']}-session Volume Profile + "
+                 f"{gex_name} ({label})\nExpiries: {exp_txt}   |   {ctx['now'].strftime('%Y-%m-%d %H:%M')} ET"
+                 f"   |   labels: top {z_top} strikes by |net GEX| ($ {unit}/1%)")
     if layout != "panel":
         ax.set_title(title, fontsize=12, pad=38)
     else:
@@ -988,7 +1089,7 @@ def spot_and_basis(inst, daily, state, last_session):
 
 
 def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, layout=None,
-            vp_bars=None, cluster_params=None):
+            vp_bars=None, cluster_params=None, zoom_charts=None):
     """
     Analizza uno strumento e restituisce un dizionario con:
       state, ref_date, last_session, vp (edges, vol, poc, val, vah), vp_src, sessions,
@@ -1002,6 +1103,9 @@ def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, l
     vp_bars: "auto" | "mixed" | "daily" (default VP_BARS).
     cluster_params: dict opzionale con prominence, smooth, min_dist, lower, upper
     (vedi detect_volume_clusters) e min_share (soglia per grafico e messaggio).
+    zoom_charts (default ZOOM_CHARTS): aggiunge in coda a charts un grafico zoom sulla zona
+    GEX per ogni grafico (tag "<tag>_zoom", chiave zoom con la finestra lo/hi).
+    render_chart(res, ch, zoom=...) ridisegna un grafico con un'altra finestra.
     Le figure matplotlib restano aperte: chi chiama le chiude con plt.close().
     """
     now = now or datetime.now(ET)
@@ -1079,9 +1183,39 @@ def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, l
                    f"Total net GEX: {by_strike['net'].sum() / div:+.2f} $ {unit}/1%")
         charts.append(dict(label=label, tag=tag, exps=exps, fig=fig, by_strike=by_strike,
                            flip=flip, call_wall=cw, put_wall=pw, magnet=magnet, regime=regime,
-                           unit=(div, unit), caption=caption, magnet_window=mwin))
+                           unit=(div, unit), caption=caption, magnet_window=mwin, zoom=None))
 
-    return dict(state=state, ref_date=ref_date, last_session=last_session, vp=vp,
-                vp_src=vp_src, sessions=sessions, px=px, exps_all=exps_all,
-                clusters=clusters, clusters_shown=shown,
-                charts=charts, ctx=ctx)
+    res = dict(state=state, ref_date=ref_date, last_session=last_session, vp=vp,
+               vp_src=vp_src, sessions=sessions, px=px, exps_all=exps_all,
+               clusters=clusters, clusters_shown=shown,
+               charts=charts, ctx=ctx, layout=layout)
+
+    # Grafici zoom sulla zona GEX, in coda alla lista (chi usa solo charts[0] e charts[1]
+    # non cambia comportamento; chi scorre tutta la lista li invia anche su Telegram)
+    if ZOOM_CHARTS if zoom_charts is None else zoom_charts:
+        for ch in list(charts):
+            lo, hi = zoom_window(chart_gex(ch), ctx)
+            zch = dict(ch, tag=f"{ch['tag']}_zoom", zoom=dict(lo=lo, hi=hi))
+            zch["fig"] = render_chart(res, zch)
+            zch["caption"] = (f"{name} - ZOOM {lo:.2f} - {hi:.2f} ({ch['label']})\n"
+                              f"Top {ZOOM_TOP_N} strikes by |net GEX| labelled with their value "
+                              f"($ {ch['unit'][1]}/1%)")
+            charts.append(zch)
+    return res
+
+
+def chart_gex(ch):
+    """Tupla GEX (by_strike, flip, call_wall, put_wall, magnet, regime) di un grafico."""
+    return ch["by_strike"], ch["flip"], ch["call_wall"], ch["put_wall"], ch["magnet"], ch["regime"]
+
+
+def render_chart(res, ch, layout=None, zoom="same"):
+    """
+    Ridisegna un grafico dai risultati di analyze() senza riscaricare nulla (per lo zoom
+    nell'app). zoom: "same" usa quello del grafico, None il profilo intero, oppure un dict
+    come in make_chart.
+    """
+    ctx = dict(res["ctx"], magnet_window=ch["magnet_window"])
+    z = ch.get("zoom") if zoom == "same" else zoom
+    return make_chart(res["vp"], chart_gex(ch), ctx, ch["label"], ch["exps"],
+                      layout or res.get("layout"), zoom=z)
