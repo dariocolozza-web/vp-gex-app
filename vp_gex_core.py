@@ -8,9 +8,13 @@
 #  set_api_key() oppure con la variabile d'ambiente MASSIVE_API_KEY.
 # -----------------------------------------------------------------------------
 #  - Volume profile: yfinance, serie continua NON aggiustata per i future (prezzi
-#    realmente scambiati, come ES1!/NQ1! su TradingView), barre 1h (fallback daily).
-#    Metodo del Volume Profile Analyzer (200 righe) con volume di ogni barra diviso
-#    tra le righe toccate e POC al centro del plateau in caso di pari merito.
+#    realmente scambiati, come ES1!/NQ1! su TradingView), barre 1h (fallback daily,
+#    senza mescolare le due granularita' salvo VP_BARS = "mixed").
+#    200 righe; il volume di ogni barra e' ripartito tra le righe in proporzione
+#    al tratto del suo range che cade in ciascuna; POC al centro del plateau in
+#    caso di pari merito; value area 70% attorno al POC.
+#  - Cluster di volume (value area multiple, dal Volume Profile Analyzer): picchi
+#    del profilo smussato, confini nelle valli, code al 10%-90% del volume interno.
 #  - GEX: catene opzioni da Massive (API), scadenze scelte in base all'orario di NY:
 #       * prima dell'apertura e durante la sessione cash -> scadenza di oggi
 #       * dopo le 16:00 ET, weekend e festivita NYSE -> giorno di borsa successivo
@@ -34,6 +38,7 @@ import matplotlib
 matplotlib.use("Agg")  # nessuna finestra: adatto a Task Scheduler e Streamlit
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
+from scipy.signal import find_peaks
 from scipy.stats import norm
 
 # =============================
@@ -43,12 +48,35 @@ MASSIVE_API_KEY = os.environ.get("MASSIVE_API_KEY", "")
 MASSIVE_BASE_URL = "https://api.massive.com"
 
 VP_DAYS = 62               # sedute nel volume profile (default)
+VP_MIN_DAYS = 1            # minimo delle sedute selezionabili per il volume profile
 VP_MAX_DAYS = 750          # massimo delle sedute selezionabili per il volume profile
 VP_ROWS = 200              # righe del profilo (come nel Volume Profile Analyzer)
 HOURLY_MAX_DAYS = 728      # yfinance fornisce barre 1h solo per gli ultimi 730 giorni di calendario
-VP_USE_HOURLY = True       # True: barre 1h; False (o orarie non disponibili): barre daily
-VP_MIN_BARS_PER_SESSION = 4  # sotto questa media di barre orarie per seduta -> barre daily
+VP_USE_HOURLY = True       # False equivale a VP_BARS = "daily" (compatibilita' con le versioni precedenti)
+VP_MIN_BARS_PER_SESSION = 4  # sedute con meno barre orarie di queste -> barra daily
+                             # (per 5m/15m la soglia equivalente in ore: 48 e 16 barre)
+# Profili brevi, modalita' "auto": barre piu' fini (yfinance le da' per gli ultimi 60 giorni).
+# (fino a N sedute, intervallo); se non coprono le sedute si passa a 1h, poi a daily.
+VP_FINE_BARS = [(20, "5m"), (40, "15m")]
+INTRADAY_MAX_DAYS = {"1h": 728, "15m": 59, "5m": 59}
+# Barre usate per il profilo:
+#   "auto"  : barre 1h se coprono almeno VP_HOURLY_MIN_COVERAGE delle sedute (le poche
+#             sedute senza orarie entrano con la barra daily); altrimenti barre daily
+#             per TUTTE le sedute, cosi' il profilo non mescola due granularita'
+#   "mixed" : comportamento della versione precedente: 1h dove ci sono, daily per il resto
+#   "daily" : solo barre daily
+VP_BARS = "auto"
+VP_HOURLY_MIN_COVERAGE = 0.95
 VALUE_AREA_PCT = 0.70
+
+# Cluster di volume (value area multiple)
+VP_CLUSTER_PROMINENCE = 0.04   # prominenza minima di un picco, quota del massimo del profilo smussato
+VP_CLUSTER_SMOOTH = 5          # media mobile (righe) prima della ricerca dei picchi
+VP_CLUSTER_MIN_DIST = 0.03     # distanza minima fra picchi, quota delle righe
+VP_CLUSTER_LOWER = 0.10        # coda inferiore di ogni cluster (percentile del volume interno)
+VP_CLUSTER_UPPER = 0.90        # coda superiore
+VP_CLUSTER_MIN_SHARE = 0.05    # grafico e messaggio: solo i cluster con almeno questa quota del volume
+VP_CLUSTER_COLORS = ["#e07a5f", "#3d9970", "#9b5de5", "#f2a65a", "#2a9d8f", "#c1121f"]
 
 N_EXP_SHORT = 1            # grafico A: solo la scadenza piu prossima
 N_EXP_LONG = 7             # grafico B: 7 scadenze
@@ -61,6 +89,14 @@ CHART_LAYOUT = "panel"     # "panel": prezzo in un pannello a sinistra; "overlay
 VP_OVERLAY_WIDTH = 0.35    # overlay: larghezza massima del volume profile (quota del grafico, da sinistra)
 GEX_OVERLAY_WIDTH = 0.60   # overlay: ampiezza totale delle barre GEX centrate (quota del grafico)
 CANDLE_MAX_SESSIONS = 150  # fino a queste sedute candele daily; oltre, linea delle chiusure + range high-low
+
+# Grafico zoom sulla zona GEX (asse dei prezzi ristretto)
+ZOOM_CHARTS = True         # analyze(): aggiunge in coda a "charts" un grafico zoom per ogni grafico GEX
+ZOOM_TOP_N = 20            # zoom: barre GEX con |net GEX| maggiore etichettate con strike e valore
+ZOOM_RENORM = True         # zoom: profilo normalizzato sul volume massimo dentro la finestra
+ZOOM_PRICE_SESSIONS = 60   # zoom: sedute mostrate nel pannello del prezzo
+ZOOM_MIN_SPAN = 0.02       # zoom automatico: ampiezza minima della finestra (quota del prezzo)
+ZOOM_PAD = 0.06            # zoom automatico: margine sopra e sotto (quota dell'ampiezza)
 
 ET = ZoneInfo("America/New_York")
 SESSION_OPEN = time(9, 30)
@@ -252,18 +288,18 @@ def load_live_yf(ticker):
     return float(h["Close"].iloc[-1]) if not h.empty else np.nan
 
 
-def load_hourly(ticker, days=180):
+def load_hourly(ticker, days=180, interval="1h"):
     """
-    Barre 1h degli ultimi `days` giorni di calendario (yfinance le fornisce al massimo
-    per gli ultimi 730 giorni, quindi days e' limitato a HOURLY_MAX_DAYS);
-    per le azioni solo sessione regolare.
+    Barre intraday (default 1h) degli ultimi `days` giorni di calendario. yfinance le
+    fornisce per gli ultimi 730 giorni (1h) o 60 giorni (5m, 15m): days e' limitato a
+    INTRADAY_MAX_DAYS. Per le azioni solo sessione regolare.
     """
-    days = int(min(days, HOURLY_MAX_DAYS))
+    days = int(min(days, INTRADAY_MAX_DAYS.get(interval, HOURLY_MAX_DAYS)))
     start = (datetime.now(ET) - timedelta(days=days)).date()
     try:
-        h = yf.Ticker(ticker).history(start=start.isoformat(), interval="1h")
+        h = yf.Ticker(ticker).history(start=start.isoformat(), interval=interval)
     except Exception as e:
-        print(f"[yfinance] barre orarie {ticker} non disponibili ({e})")
+        print(f"[yfinance] barre {interval} {ticker} non disponibili ({e})")
         return pd.DataFrame()
     if h.empty:
         return h
@@ -284,31 +320,41 @@ def add_session_date(h):
 # =============================
 #  VOLUME PROFILE
 # =============================
-def build_volume_profile(bars, rows):
+def build_volume_profile(bars, rows, method="proportional"):
     """
-    Metodo del Volume Profile Analyzer (logica Pine Script) con una correzione:
-    il range high-low del periodo e' diviso in `rows` righe uguali e il volume di
-    ogni barra e' ripartito IN PARTI UGUALI tra le righe che il suo range attraversa
-    (cosi' ogni barra pesa per il suo volume e non per l'ampiezza del suo range).
+    Il range high-low del periodo e' diviso in `rows` righe uguali e il volume di
+    ogni barra e' distribuito sulle righe che il suo range attraversa, ipotizzando
+    volume uniforme lungo il range della barra:
+      - "proportional" (default): ogni riga riceve la quota del volume pari al tratto
+        del range della barra che cade nella riga (una riga toccata appena al bordo
+        riceve poco, una attraversata per intero riceve la quota piena);
+      - "equal": parti uguali fra tutte le righe toccate (versione precedente).
+    In entrambi i casi ogni barra pesa esattamente il suo volume (la somma del profilo
+    e' il volume totale). Barre con high == low: tutto il volume alla riga del prezzo.
     E' una stima OHLCV-based, non un volume-at-price tick-by-tick.
     """
     lowest = bars["Low"].min()
     highest = bars["High"].max()
     edges = np.linspace(lowest, highest, rows + 1)
 
-    highs = bars["High"].to_numpy()[:, None]
-    lows = bars["Low"].to_numpy()[:, None]
+    highs = bars["High"].to_numpy(dtype=float)
+    lows = bars["Low"].to_numpy(dtype=float)
     vols = bars["Volume"].to_numpy(dtype=float)
+    lo_e, hi_e = edges[:-1][None, :], edges[1:][None, :]
 
-    mask = (highs > edges[:-1][None, :]) & (lows < edges[1:][None, :])
-    n_rows = mask.sum(axis=1)
-    # barre con high == low esattamente su un bordo: volume alla riga della chiusura
-    flat = n_rows == 0
+    rng = highs - lows
+    flat = rng <= 0
+    if method == "equal":
+        w = ((highs[:, None] > lo_e) & (lows[:, None] < hi_e)).astype(float)
+    else:
+        w = np.clip(np.minimum(highs[:, None], hi_e) - np.maximum(lows[:, None], lo_e), 0, None)
+    w[flat] = 0.0
     if flat.any():
-        i = np.clip(np.searchsorted(edges, bars["Close"].to_numpy()[flat]) - 1, 0, rows - 1)
-        mask[np.where(flat)[0], i] = True
-        n_rows = mask.sum(axis=1)
-    vol = (mask * (vols / n_rows)[:, None]).sum(axis=0)
+        i = np.clip(np.searchsorted(edges, highs[flat], side="right") - 1, 0, rows - 1)
+        w[np.where(flat)[0], i] = 1.0
+    tot = w.sum(axis=1)
+    tot[tot == 0] = 1.0
+    vol = ((w / tot[:, None]) * vols[:, None]).sum(axis=0)
     return edges, vol
 
 
@@ -345,46 +391,164 @@ def value_area(edges, vol, pct):
     return poc, edges[lo], edges[hi + 1]
 
 
-def volume_profile_for(inst, vp_days=None):
+def _smooth(x, window):
+    """Media mobile centrata; ai bordi media sulle sole righe disponibili."""
+    window = int(window)
+    if window <= 1:
+        return x.astype(float).copy()
+    k = np.ones(window)
+    return np.convolve(x, k, mode="same") / np.convolve(np.ones_like(x, dtype=float), k, mode="same")
+
+
+def _cum_level(seg_edges, seg_vol, pct):
+    """Prezzo in cui il volume cumulato del segmento raggiunge pct (interpolato nella riga)."""
+    cum = np.cumsum(seg_vol)
+    target = pct * cum[-1]
+    j = min(int(np.searchsorted(cum, target)), len(seg_vol) - 1)
+    prev = cum[j - 1] if j > 0 else 0.0
+    frac = (target - prev) / seg_vol[j] if seg_vol[j] > 0 else 0.0
+    return seg_edges[j] + frac * (seg_edges[j + 1] - seg_edges[j])
+
+
+def detect_volume_clusters(edges, vol, prominence=None, smooth=None, min_dist=None,
+                           lower=None, upper=None):
     """
-    Profilo delle ultime vp_days sedute (fino a VP_MAX_DAYS).
-    Ogni seduta usa le barre 1h se disponibili, altrimenti la barra daily: oltre i
-    ~730 giorni di calendario coperti dalle orarie di yfinance (circa 500 sedute)
-    le sedute piu' vecchie entrano nel profilo con la barra daily.
+    Cluster di volume (value area multiple), metodo del Volume Profile Analyzer:
+      1. profilo smussato con una media mobile di `smooth` righe;
+      2. picchi con prominenza minima `prominence` (quota del massimo smussato) e
+         distanza minima `min_dist` (quota delle righe);
+      3. i confini fra cluster sono le valli (minimi) fra picchi consecutivi; la riga
+         di valle va al cluster superiore, cosi' nessuna riga e' contata due volte;
+      4. per ogni cluster: code ai percentili `lower`/`upper` del volume interno
+         (interpolati sui bordi delle righe, coerenti con VAL/VAH), POC locale e quota
+         del volume totale. I percentili sono sul volume reale, non su un fit gaussiano.
+    Restituisce una lista di dict ordinata per prezzo crescente.
     """
-    vp_days = int(min(vp_days or VP_DAYS, VP_MAX_DAYS))
+    prominence = VP_CLUSTER_PROMINENCE if prominence is None else prominence
+    smooth = VP_CLUSTER_SMOOTH if smooth is None else smooth
+    min_dist = VP_CLUSTER_MIN_DIST if min_dist is None else min_dist
+    lower = VP_CLUSTER_LOWER if lower is None else lower
+    upper = VP_CLUSTER_UPPER if upper is None else upper
+
+    vol = np.asarray(vol, dtype=float)
+    n = len(vol)
+    total_all = vol.sum()
+    if n == 0 or total_all <= 0:
+        return []
+
+    sm = _smooth(vol, smooth)
+    peaks, _ = find_peaks(sm, prominence=prominence * sm.max(), distance=max(1, int(n * min_dist)))
+    if len(peaks) == 0:
+        peaks = np.array([int(np.argmax(sm))])
+
+    bounds = [0] + [int(p0 + np.argmin(sm[p0:p1 + 1])) for p0, p1 in zip(peaks[:-1], peaks[1:])] + [n]
+
+    clusters = []
+    for start, end in zip(bounds[:-1], bounds[1:]):
+        if end <= start:
+            continue
+        seg_vol, seg_edges = vol[start:end], edges[start:end + 1]
+        total = seg_vol.sum()
+        if total <= 0:
+            continue
+        plo, phi = poc_index(seg_vol)
+        clusters.append(dict(
+            price_min=float(seg_edges[0]), price_max=float(seg_edges[-1]),
+            va_low=float(_cum_level(seg_edges, seg_vol, lower)),
+            va_high=float(_cum_level(seg_edges, seg_vol, upper)),
+            poc=float((seg_edges[plo] + seg_edges[phi + 1]) / 2),
+            volume_total=float(total), volume_share=float(total / total_all),
+        ))
+    return clusters
+
+
+def main_clusters(clusters, min_share=None, max_n=8):
+    """
+    Cluster da mostrare in grafico e messaggio: quota di volume >= min_share, al massimo
+    i max_n con la quota maggiore (la didascalia Telegram ha un limite di 1024 caratteri),
+    in ordine di prezzo crescente.
+    """
+    min_share = VP_CLUSTER_MIN_SHARE if min_share is None else min_share
+    keep = [c for c in clusters if c["volume_share"] >= min_share]
+    keep = sorted(keep, key=lambda c: c["volume_share"], reverse=True)[:max_n]
+    return sorted(keep, key=lambda c: c["price_min"])
+
+
+def _intraday_for_sessions(inst, sessions, vp_days, interval):
+    """
+    Barre `interval` delle sedute richieste e sedute coperte. Una seduta e' coperta se ha
+    almeno l'equivalente di VP_MIN_BARS_PER_SESSION ore di barre; la seduta in corso con
+    almeno una barra (subito dopo l'apertura ne ha poche, ma valgono piu' della sua barra
+    daily parziale). La prima seduta scaricata e' esclusa perche' puo' essere parziale.
+    """
+    minutes = {"1h": 60, "15m": 15, "5m": 5}[interval]
+    min_bars = int(np.ceil(VP_MIN_BARS_PER_SESSION * 60 / minutes))
+    # giorni di calendario necessari: ~7/5 per i weekend, piu' festivita' e margine
+    bars = load_hourly(inst["vp_ticker"], int(np.ceil(vp_days * 1.5)) + 10, interval=interval)
+    if bars is None or bars.empty:
+        return pd.DataFrame(), pd.DatetimeIndex([])
+    bars = add_session_date(bars)
+    first_dl = bars["session"].min()
+    bars = bars[(bars["Volume"] > 0) & bars["session"].isin(sessions) & (bars["session"] > first_dl)]
+    counts = bars.groupby("session").size()
+    ok = counts >= min_bars
+    if len(counts) and counts.index.max() == sessions[-1]:
+        ok.iloc[-1] = counts.iloc[-1] >= 1
+    covered = pd.DatetimeIndex(counts[ok].index)
+    return bars[bars["session"].isin(covered)], covered
+
+
+def volume_profile_for(inst, vp_days=None, bars_mode=None):
+    """
+    Profilo delle ultime vp_days sedute (da VP_MIN_DAYS a VP_MAX_DAYS).
+    bars_mode (default VP_BARS):
+      "auto"  - la barra piu' fine che copre almeno VP_HOURLY_MIN_COVERAGE delle sedute:
+                5m fino a 20 sedute, 15m fino a 40 (VP_FINE_BARS), poi 1h, altrimenti daily
+                per tutte (oltre i ~730 giorni delle orarie di yfinance, circa 500 sedute).
+                Le poche sedute non coperte entrano con la barra daily;
+      "mixed" - 1h dove disponibili, daily per le sedute piu' vecchie;
+      "daily" - solo barre daily.
+    """
+    vp_days = int(min(max(vp_days or VP_DAYS, VP_MIN_DAYS), VP_MAX_DAYS))
+    mode = (bars_mode or VP_BARS) if VP_USE_HOURLY else "daily"
+    if mode not in ("auto", "mixed", "daily"):
+        raise ValueError(f"bars_mode must be 'auto', 'mixed' or 'daily', not {mode!r}")
     # storico daily sufficiente a coprire le sedute richieste (~252 sedute l'anno)
     period = "1y" if vp_days <= 240 else ("2y" if vp_days <= 490 else "5y")
     daily = load_daily(inst["vp_ticker"], period)
     daily = daily[daily["Volume"] > 0]
     sessions = daily.index[-vp_days:]
 
-    hourly_ok = pd.DatetimeIndex([])
-    hourly = pd.DataFrame()
-    if VP_USE_HOURLY:
-        # giorni di calendario necessari: ~7/5 per i weekend, piu' festivita' e margine
-        hourly = load_hourly(inst["vp_ticker"], int(np.ceil(vp_days * 1.5)) + 10)
-        if not hourly.empty:
-            hourly = add_session_date(hourly)
-            first_dl = hourly["session"].min()   # prima seduta scaricata: puo' essere parziale
-            hourly = hourly[(hourly["Volume"] > 0) & hourly["session"].isin(sessions)
-                            & (hourly["session"] > first_dl)]
-            counts = hourly.groupby("session").size()
-            hourly_ok = pd.DatetimeIndex(counts[counts >= VP_MIN_BARS_PER_SESSION].index)
-            hourly = hourly[hourly["session"].isin(hourly_ok)]
+    if mode == "auto":
+        candidates = [iv for n, iv in VP_FINE_BARS if vp_days <= n][:1] + ["1h"]
+    elif mode == "mixed":
+        candidates = ["1h"]
+    else:
+        candidates = []
 
-    daily_sessions = sessions.difference(hourly_ok)
-    n_h, n_d = len(hourly), len(daily_sessions)
+    intra, covered, interval, note = pd.DataFrame(), pd.DatetimeIndex([]), None, ""
+    for iv in candidates:
+        bars_iv, cov_iv = _intraday_for_sessions(inst, sessions, vp_days, iv)
+        coverage = len(cov_iv) / len(sessions) if len(sessions) else 0.0
+        if mode == "mixed" or coverage >= VP_HOURLY_MIN_COVERAGE:
+            intra, covered, interval = bars_iv, cov_iv, iv
+            break
+        if len(cov_iv):
+            note = f" ({iv} bars cover only {coverage:.0%} of sessions)"
+            print(f"[VP {inst['name']}] barre {iv} solo su {coverage:.0%} delle sedute")
+
+    daily_sessions = sessions.difference(covered)
+    n_h, n_d = len(intra), len(daily_sessions)
     cols = ["Open", "High", "Low", "Close", "Volume"]
     if n_h and n_d:
-        bars = pd.concat([daily.loc[daily_sessions, cols], hourly[cols]], ignore_index=True)
-        src = f"1h bars ({n_h}) + daily bars ({n_d} sessions)"
-        print(f"[VP {inst['name']}] {len(hourly_ok)} sedute su barre 1h, {n_d} su barre daily")
+        bars = pd.concat([daily.loc[daily_sessions, cols], intra[cols]], ignore_index=True)
+        src = f"{interval} bars ({n_h}) + daily bars ({n_d} sessions)"
+        print(f"[VP {inst['name']}] {len(covered)} sedute su barre {interval}, {n_d} su barre daily")
     elif n_h:
-        bars, src = hourly[cols], f"1h bars ({n_h})"
+        bars, src = intra[cols], f"{interval} bars ({n_h})"
     else:
         bars = daily.loc[sessions, cols]
-        src = "daily bars" + (" (hourly unavailable)" if VP_USE_HOURLY else "")
+        src = "daily bars" + (note or (" (intraday unavailable)" if mode != "daily" else ""))
 
     edges, vol = build_volume_profile(bars, VP_ROWS)
     poc, val, vah = value_area(edges, vol, VALUE_AREA_PCT)
@@ -604,11 +768,46 @@ def _plot_price(axp, price, last):
     axp.grid(axis="y", color="lightgray", linewidth=0.5, alpha=0.6)
 
 
-def make_chart(vp, gex, ctx, label, exps, layout=None):
+def zoom_window(gex, ctx, top_n=None, mode="auto", pct=None, lo=None, hi=None):
+    """
+    Finestra di prezzo (lo, hi) per il grafico zoom, in prezzi del grafico (per i future
+    gli strike sono gia' traslati con il basis).
+      mode="auto": zona GEX = ultimo prezzo, gamma flip, call/put wall, magnet e i top_n
+                   strike con |net GEX| maggiore; ampiezza minima ZOOM_MIN_SPAN del prezzo,
+                   margine ZOOM_PAD;
+      mode="pct" : ultimo prezzo +/- pct (quota, es. 0.03);
+      mode="range": lo e hi dati.
+    """
+    last = ctx["last"]
+    if mode == "pct":
+        return last * (1 - pct), last * (1 + pct)
+    if mode == "range":
+        return (min(lo, hi), max(lo, hi))
+    by_strike, flip, call_wall, put_wall, magnet, _ = gex
+    basis = ctx["basis"]
+    top_n = ZOOM_TOP_N if top_n is None else top_n
+    top = by_strike["net"].abs().sort_values(ascending=False).index[:top_n]
+    ys = [last] + [float(k) + basis for k in top]
+    ys += [v + basis for v in (flip, call_wall, put_wall, magnet[0]) if not np.isnan(v)]
+    y_lo, y_hi = min(ys), max(ys)
+    span = y_hi - y_lo
+    min_span = last * ZOOM_MIN_SPAN
+    if span < min_span:
+        mid = (y_lo + y_hi) / 2
+        y_lo, y_hi, span = mid - min_span / 2, mid + min_span / 2, min_span
+    pad = span * ZOOM_PAD
+    return y_lo - pad, y_hi + pad
+
+
+def make_chart(vp, gex, ctx, label, exps, layout=None, zoom=None):
     """
     layout: "panel" (prezzo in un pannello a sinistra, stessa scala), "overlay" (prezzo,
     volume profile e GEX sovrapposti nello stesso riquadro) o "profile" (solo profilo + GEX).
     Default: CHART_LAYOUT, oppure "profile" se SHOW_PRICE_PANEL e' False.
+    zoom: None (profilo intero) oppure dict con lo, hi (finestra di prezzo, vedi zoom_window)
+    e facoltativi renorm (profilo normalizzato nella finestra, default ZOOM_RENORM), top_n
+    (barre GEX etichettate con strike e valore, default ZOOM_TOP_N) e price_sessions
+    (sedute nel pannello del prezzo, default ZOOM_PRICE_SESSIONS).
     """
     edges, vol, poc, val, vah = vp
     by_strike, flip, call_wall, put_wall, magnet, regime = gex
@@ -616,6 +815,12 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
     name, under = ctx["name"], ctx["under"]
 
     price = ctx.get("price")
+    if zoom:
+        z_lo, z_hi = sorted((float(zoom["lo"]), float(zoom["hi"])))
+        z_renorm = zoom.get("renorm", ZOOM_RENORM)
+        z_top = int(zoom.get("top_n", ZOOM_TOP_N))
+        if price is not None:
+            price = price.tail(int(zoom.get("price_sessions", ZOOM_PRICE_SESSIONS)))
     layout = layout or (CHART_LAYOUT if SHOW_PRICE_PANEL else "profile")
     if price is None or len(price) < 2:
         layout = "profile"
@@ -638,22 +843,40 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
     #     VP_OVERLAY_WIDTH del grafico)
     mids = (edges[:-1] + edges[1:]) / 2
     row_h = edges[1] - edges[0]
-    vnorm = vol / vol.max()
+    vref = vol.max()
+    norm_txt = "Normalized volume"
+    if zoom and z_renorm:
+        win = (edges[1:] > z_lo) & (edges[:-1] < z_hi)
+        if win.any() and vol[win].max() > 0:
+            vref = vol[win].max()
+            norm_txt = "Volume normalized to the zoom window"
+    vnorm = vol / vref
     in_va = (mids >= val) & (mids <= vah)
     a_out, a_in = (0.18, 0.35) if overlay else (0.25, 0.50)
     ax.barh(mids[~in_va], vnorm[~in_va], height=row_h * 0.9, color="steelblue", alpha=a_out)
     ax.barh(mids[in_va], vnorm[in_va], height=row_h * 0.9, color="steelblue", alpha=a_in)
-    vp_txt = f"Normalized volume ({ctx['vp_days']} sessions, {ctx['vp_src']}, {VP_ROWS} rows)"
+    n_s = ctx["vp_days"]
+    vp_txt = f"{norm_txt} ({n_s} session{'s' if n_s != 1 else ''}, {ctx['vp_src']}, {VP_ROWS} rows)"
     ax.set_ylabel(f"{name} price") if axp is None else axp.set_ylabel(f"{name} price")
+    clusters = ctx.get("clusters") or []
     if overlay:
-        ax.set_xlim(0, 1 / VP_OVERLAY_WIDTH)
+        x_max, x_br = 1 / VP_OVERLAY_WIDTH, 1.04
+        ax.set_xlim(0, x_max)
         ax.set_xticks([])
         ax.axhspan(val, vah, color="steelblue", alpha=0.05, linewidth=0)
     else:
-        ax.set_xlim(0, 1.05)
+        x_max, x_br = (1.2 if clusters else 1.05), 1.08
+        ax.set_xlim(0, x_max)
+        ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0])
         ax.set_xlabel(vp_txt)
     if axp is not None:
         axp.axhspan(val, vah, color="steelblue", alpha=0.07, linewidth=0)  # value area sul prezzo
+
+    # --- Cluster di volume: banda leggera sul profilo (barre ed etichette dopo il GEX, sopra le barre)
+    for i, c in enumerate(clusters):
+        col = VP_CLUSTER_COLORS[i % len(VP_CLUSTER_COLORS)]
+        ax.axhspan(c["va_low"], c["va_high"], xmin=0, xmax=1.0 / x_max, color=col, alpha=0.08,
+                   linewidth=0)
 
     # --- GEX (asse x superiore). Overlay: barre centrate nel grafico, larghe al massimo
     #     GEX_OVERLAY_WIDTH della larghezza complessiva (meta' per lato)
@@ -661,34 +884,68 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
     strikes_px = by_strike.index.values + basis
     div, unit = gex_unit(by_strike["net"].values)
     g = by_strike["net"].values / div
-    gmax = np.abs(g).max() if len(g) and np.abs(g).max() > 0 else 1.0
+    g_in = g[(strikes_px >= z_lo) & (strikes_px <= z_hi)] if zoom else g  # zoom: scala sulla finestra
+    gmax = np.abs(g_in).max() if len(g_in) and np.abs(g_in).max() > 0 else 1.0
     step = np.median(np.diff(by_strike.index.values)) if len(by_strike) > 1 else row_h
     colors = np.where(g >= 0, "green", "red")
     edgecolors = np.where(g >= 0, "darkgreen", "darkred")
-    half = gmax / GEX_OVERLAY_WIDTH if overlay else gmax * 1.25
+    # zoom: piu' spazio ai lati per le etichette con strike e valore
+    half = gmax / GEX_OVERLAY_WIDTH if overlay else gmax * (1.7 if zoom else 1.25)
     ax2.set_xlim(-half, half)                     # zero al centro del grafico
     ax2.barh(strikes_px, g, height=step * 0.7, color=colors, alpha=GEX_BAR_ALPHA,
              edgecolor=edgecolors, linewidth=0.6)
     ax2.axvline(0, color="gray", linewidth=0.8, alpha=0.6 if overlay else 1.0)
     ax2.set_xlabel(f"{under} net GEX ($ {unit} per 1% move)")
 
-    # Etichette sugli strike con |GEX| maggiore (scarta quelle troppo vicine fra loro)
-    y_span = (max(edges[-1], strikes_px.max()) - min(edges[0], strikes_px.min())
-              if len(strikes_px) else edges[-1] - edges[0])
-    min_gap = y_span * 0.02
-    top = []
-    for k in by_strike["net"].abs().sort_values(ascending=False).index:
-        if all(abs(k - t) >= min_gap for t in top):
-            top.append(k)
-        if len(top) == TOP_N_STRIKES:
-            break
-    for k in top:
-        v = by_strike.loc[k, "net"] / div
-        txt = (f"{k:.0f} | {k + basis:.0f}" if ctx["is_future"] else fmt_strike(k))
-        c = "darkgreen" if v >= 0 else "darkred"
-        ax2.text(v + np.sign(v) * gmax * 0.02, k + basis, txt, fontsize=7.5,
-                 ha="left" if v >= 0 else "right", va="center", color=c,
-                 bbox=dict(facecolor="white", edgecolor="none", alpha=0.6, pad=0.5) if overlay else None)
+    # Cluster: barra colorata fra le code, triangolo sul POC locale, etichetta con la quota.
+    # Disegnati su ax2 (stesso asse y, sopra le barre GEX) con x in frazione dell'asse.
+    trc = ax2.get_yaxis_transform()
+    xf = x_br / x_max
+    for i, c in enumerate(clusters):
+        col = VP_CLUSTER_COLORS[i % len(VP_CLUSTER_COLORS)]
+        c_lo, c_hi = c["va_low"], c["va_high"]
+        if zoom:  # nello zoom: solo la parte visibile; numerazione uguale al grafico intero
+            if c_hi < z_lo or c_lo > z_hi:
+                continue
+            c_lo, c_hi = max(c_lo, z_lo), min(c_hi, z_hi)
+        ax2.plot([xf, xf], [c_lo, c_hi], transform=trc, color=col, linewidth=3.5,
+                 solid_capstyle="butt")
+        if c_lo <= c["poc"] <= c_hi:
+            ax2.plot([xf], [c["poc"]], transform=trc, marker="<", color=col, markersize=6)
+        ax2.text(xf + 0.012, (c_lo + c_hi) / 2, f"C{i + 1} {c['volume_share'] * 100:.0f}%",
+                 transform=trc, fontsize=7.5, color=col, fontweight="bold", va="center", ha="left",
+                 bbox=dict(facecolor="white", edgecolor="none", alpha=0.75, pad=0.3))
+
+    if zoom:
+        # Zoom: i top N strike per |net GEX| dentro la finestra, con strike e valore accanto
+        # alla barra (tutti, anche se vicini: le barre adiacenti hanno gia' righe separate)
+        vis = by_strike[(strikes_px >= z_lo) & (strikes_px <= z_hi)]
+        for k in vis["net"].abs().sort_values(ascending=False).index[:z_top]:
+            v = by_strike.loc[k, "net"] / div
+            ks = (f"{k:.0f} | {k + basis:.0f}" if ctx["is_future"] else fmt_strike(k))
+            c = "darkgreen" if v >= 0 else "darkred"
+            ax2.text(v + (1 if v >= 0 else -1) * gmax * 0.02, k + basis, f"{ks}   {v:+.2f}",
+                     fontsize=7.5, ha="left" if v >= 0 else "right", va="center", color=c,
+                     fontweight="bold",
+                     bbox=dict(facecolor="white", edgecolor="none", alpha=0.7, pad=0.4))
+    else:
+        # Etichette sugli strike con |GEX| maggiore (scarta quelle troppo vicine fra loro)
+        y_span = (max(edges[-1], strikes_px.max()) - min(edges[0], strikes_px.min())
+                  if len(strikes_px) else edges[-1] - edges[0])
+        min_gap = y_span * 0.02
+        top = []
+        for k in by_strike["net"].abs().sort_values(ascending=False).index:
+            if all(abs(k - t) >= min_gap for t in top):
+                top.append(k)
+            if len(top) == TOP_N_STRIKES:
+                break
+        for k in top:
+            v = by_strike.loc[k, "net"] / div
+            txt = (f"{k:.0f} | {k + basis:.0f}" if ctx["is_future"] else fmt_strike(k))
+            c = "darkgreen" if v >= 0 else "darkred"
+            ax2.text(v + np.sign(v) * gmax * 0.02, k + basis, txt, fontsize=7.5,
+                     ha="left" if v >= 0 else "right", va="center", color=c,
+                     bbox=dict(facecolor="white", edgecolor="none", alpha=0.6, pad=0.5) if overlay else None)
 
     # --- Prezzo. Overlay: asse creato per ultimo, cosi' la linea resta sopra le barre
     if overlay:
@@ -702,12 +959,15 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
         axp.set_xlabel(f"{name} daily price ({len(price)} sessions)")
 
     # --- Range verticale
-    y_lo = min(edges[0], strikes_px.min() if len(strikes_px) else edges[0])
-    y_hi = max(edges[-1], strikes_px.max() if len(strikes_px) else edges[-1])
-    if axp is not None:  # il pannello del prezzo deve restare tutto visibile (anche l'ultimo prezzo)
-        y_lo = min(y_lo, float(price["Low"].min()), ctx["last"])
-        y_hi = max(y_hi, float(price["High"].max()), ctx["last"])
-    pad = (y_hi - y_lo) * 0.02
+    if zoom:
+        y_lo, y_hi, pad = z_lo, z_hi, 0.0
+    else:
+        y_lo = min(edges[0], strikes_px.min() if len(strikes_px) else edges[0])
+        y_hi = max(edges[-1], strikes_px.max() if len(strikes_px) else edges[-1])
+        if axp is not None:  # il pannello del prezzo deve restare tutto visibile (anche l'ultimo prezzo)
+            y_lo = min(y_lo, float(price["Low"].min()), ctx["last"])
+            y_hi = max(y_hi, float(price["High"].max()), ctx["last"])
+        pad = (y_hi - y_lo) * 0.02
     ax.set_ylim(y_lo - pad, y_hi + pad)
 
     # --- Livelli
@@ -741,8 +1001,21 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
         if axp is not None:  # stessi livelli, piu' leggeri, anche sul pannello del prezzo
             axp.axhline(y, color=c, linestyle=ls, linewidth=lw * 0.6, alpha=0.6)
 
+    if zoom:
+        # livelli fuori dalla finestra: etichetta sul bordo con la direzione, senza linea
+        zl = []
+        for txt, y, c, ls, lw in levels:
+            if y > y_hi:
+                zl.append((f"▲ {txt}", y_hi, c, ls, lw))
+            elif y < y_lo:
+                zl.append((f"▼ {txt}", y_lo, c, ls, lw))
+            else:
+                zl.append((txt, y, c, ls, lw))
+        levels = zl
     ys = [l[1] for l in levels]
     ylab = _spread_labels(ys, (y_hi - y_lo + 2 * pad) * 0.032)
+    if zoom and len(ylab) and ylab.max() > y_hi:  # etichette spinte oltre il bordo alto: scala in giu'
+        ylab = ylab - (ylab.max() - y_hi)
     tr = ax.get_yaxis_transform()
     for (txt, y, c, _, _), yl in zip(levels, ylab):
         ax.annotate(txt, xy=(1.0, y), xycoords=tr, xytext=(1.02, yl), textcoords=tr,
@@ -757,17 +1030,32 @@ def make_chart(vp, gex, ctx, label, exps, layout=None):
         mpatches.Patch(facecolor="green", edgecolor="darkgreen", alpha=GEX_BAR_ALPHA, label="Net GEX > 0"),
         mpatches.Patch(facecolor="red", edgecolor="darkred", alpha=GEX_BAR_ALPHA, label="Net GEX < 0"),
     ]
+    if clusters:
+        c_lo, c_hi = ctx.get("cluster_pcts", (VP_CLUSTER_LOWER, VP_CLUSTER_UPPER))
+        handles.append(plt.Line2D([], [], color=VP_CLUSTER_COLORS[0], linewidth=3.5,
+                                  label=f"Volume clusters ({c_lo:.0%}-{c_hi:.0%} of each, "
+                                        f"< = local POC)"))
     if overlay:
         handles.insert(0, plt.Line2D([], [], color="black", linewidth=1.2, label=f"{name} daily price"))
         fig.legend(handles=handles, loc="lower right", bbox_to_anchor=(0.99, 0.015), fontsize=9)
+    elif zoom:
+        # zoom: legenda fuori dal riquadro, in basso a destra, per non coprire le etichette GEX
+        fig.legend(handles=handles, loc="lower right", bbox_to_anchor=(0.99, 0.005), fontsize=8.5,
+                   ncol=3 if layout == "panel" else 1)
     else:
-        ax.legend(handles=handles, loc="lower right", fontsize=9)
+        # con i cluster la legenda si sposta a sinistra delle loro barre
+        ax.legend(handles=handles, loc="lower right", fontsize=9,
+                  bbox_to_anchor=((x_br / x_max) - 0.02, 0.0) if clusters else None)
 
     # --- Titolo e riquadro informativo
     exp_txt = ", ".join(e.strftime("%b %d") for e in exps)
     gex_name = f"{under} GEX" if ctx["is_future"] else "GEX"
     title = (f"{name} - {ctx['vp_days']}-session Volume Profile + {gex_name} ({label})\n"
              f"Expiries: {exp_txt}   |   {ctx['now'].strftime('%Y-%m-%d %H:%M')} ET")
+    if zoom:
+        title = (f"{name} - ZOOM {y_lo:.2f} - {y_hi:.2f}  |  {ctx['vp_days']}-session Volume Profile + "
+                 f"{gex_name} ({label})\nExpiries: {exp_txt}   |   {ctx['now'].strftime('%Y-%m-%d %H:%M')} ET"
+                 f"   |   labels: top {z_top} strikes by |net GEX| ($ {unit}/1%)")
     if layout != "panel":
         ax.set_title(title, fontsize=12, pad=38)
     else:
@@ -828,20 +1116,28 @@ def spot_and_basis(inst, daily, state, last_session):
                 basis_src=f"4:00 pm closes of {last_session:%Y-%m-%d}")
 
 
-def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, layout=None):
+def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, layout=None,
+            vp_bars=None, cluster_params=None, zoom_charts=None):
     """
     Analizza uno strumento e restituisce un dizionario con:
       state, ref_date, last_session, vp (edges, vol, poc, val, vah), vp_src, sessions,
+      clusters (tutti i cluster di volume), clusters_shown (quelli in grafico e messaggio),
       px (last, basis, spot, ...), exps_all e charts: una voce per grafico con
       label, tag, exps, fig, by_strike, flip, call_wall, put_wall, magnet, regime,
       unit (div, nome) e caption (testo riassuntivo in inglese).
     Secondo grafico: se exp_days_long e' indicato, tutte le scadenze entro quei giorni
     di calendario dalla scadenza di riferimento (max MAX_EXP_DAYS); altrimenti le prime
     n_exp_long scadenze (7 di default).
+    vp_bars: "auto" | "mixed" | "daily" (default VP_BARS).
+    cluster_params: dict opzionale con prominence, smooth, min_dist, lower, upper
+    (vedi detect_volume_clusters) e min_share (soglia per grafico e messaggio).
+    zoom_charts (default ZOOM_CHARTS): aggiunge in coda a charts un grafico zoom sulla zona
+    GEX per ogni grafico (tag "<tag>_zoom", chiave zoom con la finestra lo/hi).
+    render_chart(res, ch, zoom=...) ridisegna un grafico con un'altra finestra.
     Le figure matplotlib restano aperte: chi chiama le chiude con plt.close().
     """
     now = now or datetime.now(ET)
-    vp_days = int(min(vp_days or VP_DAYS, VP_MAX_DAYS))
+    vp_days = int(min(max(vp_days or VP_DAYS, VP_MIN_DAYS), VP_MAX_DAYS))
     n_long = int(n_exp_long or N_EXP_LONG)
     days_long = min(int(exp_days_long), MAX_EXP_DAYS) if exp_days_long else None
     if days_long:
@@ -853,8 +1149,12 @@ def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, l
     state, ref_date, last_session = market_context(now)
     name = inst["name"]
 
-    daily, sessions, vp, vp_src = volume_profile_for(inst, vp_days)
+    daily, sessions, vp, vp_src = volume_profile_for(inst, vp_days, vp_bars)
     edges, vol, poc, val, vah = vp
+    cp = dict(cluster_params or {})
+    min_share = cp.pop("min_share", None)
+    clusters = detect_volume_clusters(edges, vol, **cp)
+    shown = main_clusters(clusters, min_share)
     px = spot_and_basis(inst, daily, state, last_session)
 
     chain = prepare_chain(fetch_chain(inst, px["spot"], ref_date), inst, now)
@@ -865,7 +1165,12 @@ def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, l
     ctx = dict(now=now, state=state, ref_date=ref_date, vp_src=vp_src, vp_days=vp_days, **px,
                name=name, under=inst["under"], is_future=inst["is_future"],
                vp_ticker=inst["vp_ticker"],
-               price=daily.loc[sessions, ["Open", "High", "Low", "Close"]])
+               price=daily.loc[sessions, ["Open", "High", "Low", "Close"]],
+               clusters=shown,
+               cluster_pcts=(cp.get("lower", VP_CLUSTER_LOWER), cp.get("upper", VP_CLUSTER_UPPER)))
+    cluster_txt = "".join(
+        f"C{i + 1} {c['va_low']:.2f} - {c['va_high']:.2f} (POC {c['poc']:.2f}, "
+        f"{c['volume_share'] * 100:.0f}%)\n" for i, c in enumerate(shown))
     basis = px["basis"]
 
     nearest_dte = trading_days_between(ref_date, exps_all[0])
@@ -897,7 +1202,8 @@ def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, l
                    f"{name} {px['last']:.2f}"
                    + (f" | basis {basis:+.2f}" if inst["is_future"] else "") + "\n"
                    f"POC {poc:.2f} | VA {val:.2f} - {vah:.2f}\n"
-                   f"Gamma flip: {fmt(flip)}\n"
+                   + (f"Volume clusters:\n{cluster_txt}" if cluster_txt else "")
+                   + f"Gamma flip: {fmt(flip)}\n"
                    f"Call wall: {fmt(cw)}\n"
                    f"Put wall: {fmt(pw)}\n"
                    f"Gamma magnet ({'+' if magnet[1] > 0 else '-'}): {fmt(magnet[0])}\n"
@@ -905,8 +1211,39 @@ def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, l
                    f"Total net GEX: {by_strike['net'].sum() / div:+.2f} $ {unit}/1%")
         charts.append(dict(label=label, tag=tag, exps=exps, fig=fig, by_strike=by_strike,
                            flip=flip, call_wall=cw, put_wall=pw, magnet=magnet, regime=regime,
-                           unit=(div, unit), caption=caption, magnet_window=mwin))
+                           unit=(div, unit), caption=caption, magnet_window=mwin, zoom=None))
 
-    return dict(state=state, ref_date=ref_date, last_session=last_session, vp=vp,
-                vp_src=vp_src, sessions=sessions, px=px, exps_all=exps_all,
-                charts=charts, ctx=ctx)
+    res = dict(state=state, ref_date=ref_date, last_session=last_session, vp=vp,
+               vp_src=vp_src, sessions=sessions, px=px, exps_all=exps_all,
+               clusters=clusters, clusters_shown=shown,
+               charts=charts, ctx=ctx, layout=layout)
+
+    # Grafici zoom sulla zona GEX, in coda alla lista (chi usa solo charts[0] e charts[1]
+    # non cambia comportamento; chi scorre tutta la lista li invia anche su Telegram)
+    if ZOOM_CHARTS if zoom_charts is None else zoom_charts:
+        for ch in list(charts):
+            lo, hi = zoom_window(chart_gex(ch), ctx)
+            zch = dict(ch, tag=f"{ch['tag']}_zoom", zoom=dict(lo=lo, hi=hi))
+            zch["fig"] = render_chart(res, zch)
+            zch["caption"] = (f"{name} - ZOOM {lo:.2f} - {hi:.2f} ({ch['label']})\n"
+                              f"Top {ZOOM_TOP_N} strikes by |net GEX| labelled with their value "
+                              f"($ {ch['unit'][1]}/1%)")
+            charts.append(zch)
+    return res
+
+
+def chart_gex(ch):
+    """Tupla GEX (by_strike, flip, call_wall, put_wall, magnet, regime) di un grafico."""
+    return ch["by_strike"], ch["flip"], ch["call_wall"], ch["put_wall"], ch["magnet"], ch["regime"]
+
+
+def render_chart(res, ch, layout=None, zoom="same"):
+    """
+    Ridisegna un grafico dai risultati di analyze() senza riscaricare nulla (per lo zoom
+    nell'app). zoom: "same" usa quello del grafico, None il profilo intero, oppure un dict
+    come in make_chart.
+    """
+    ctx = dict(res["ctx"], magnet_window=ch["magnet_window"])
+    z = ch.get("zoom") if zoom == "same" else zoom
+    return make_chart(res["vp"], chart_gex(ch), ctx, ch["label"], ch["exps"],
+                      layout or res.get("layout"), zoom=z)

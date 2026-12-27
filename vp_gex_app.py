@@ -73,11 +73,35 @@ with c2:
         placeholder="e.g. GLD, SPY" if kind == "ETF" else "e.g. NVDA, AAPL",
         help="Yahoo Finance ticker; it must have US-listed options.",
     )
+
+# Sedute del profilo: slider e casella numerica sincronizzati (il valore si puo' anche scrivere)
+for _k in ("vp_days_sl", "vp_days_num"):
+    st.session_state.setdefault(_k, core.VP_DAYS)
+
+
+def _vp_from_slider():
+    st.session_state["vp_days_num"] = st.session_state["vp_days_sl"]
+
+
+def _vp_from_number():
+    st.session_state["vp_days_sl"] = st.session_state["vp_days_num"]
+
+
 with c3:
-    vp_days = st.slider("Volume profile sessions", 20, core.VP_MAX_DAYS, core.VP_DAYS, 1,
-                        help="Number of sessions used to build the Volume Profile. Hourly bars "
-                             "cover about the last 500 sessions (Yahoo Finance limit of 730 days); "
-                             "older sessions use daily bars.")
+    s3a, s3b = st.columns([3, 1.2])
+    with s3a:
+        st.slider("Volume profile sessions", core.VP_MIN_DAYS, core.VP_MAX_DAYS, step=1,
+                  key="vp_days_sl", on_change=_vp_from_slider,
+                  help="Number of sessions used to build the Volume Profile. In Auto mode: "
+                       "5-minute bars up to 20 sessions, 15-minute bars up to 40, hourly bars "
+                       "up to about 500 sessions (Yahoo Finance limits: 60 days for 5m/15m, "
+                       "730 days for 1h), daily bars beyond that.")
+    with s3b:
+        st.number_input("Sessions", core.VP_MIN_DAYS, core.VP_MAX_DAYS, step=1, key="vp_days_num",
+                        on_change=_vp_from_number,
+                        help=f"Type the number of sessions ({core.VP_MIN_DAYS}-{core.VP_MAX_DAYS}); "
+                             "the slider follows.")
+vp_days = int(st.session_state["vp_days_sl"])
 with c5:
     exp_days_long = st.number_input(
         "Expiries within (days)", 1, core.MAX_EXP_DAYS,
@@ -112,6 +136,35 @@ with st.expander("Advanced settings (windows)"):
     with a3:
         magnet_long = st.number_input("Gamma magnet, second chart (± %)", 0.25, 20.0,
                                       defaults["magnet_long"] * 100, 0.25, key=f"ml_{kind}") / 100
+
+BARS = {
+    "Auto (finest bar size that covers all sessions)": "auto",
+    "Mixed (1h where available, daily for older sessions)": "mixed",
+    "Daily bars only": "daily",
+}
+with st.expander("Volume profile and clusters"):
+    b1, b2, b3, b4 = st.columns([2.2, 1.3, 1.3, 1.3])
+    with b1:
+        bars_label = st.selectbox(
+            "Bars used for the profile", list(BARS.keys()),
+            help="Auto: 5m bars up to 20 sessions, 15m up to 40, then 1h, as long as they cover at "
+                 f"least {core.VP_HOURLY_MIN_COVERAGE:.0%} of the sessions; otherwise the next bar size, "
+                 "and daily bars for all sessions as a last resort, so the profile never mixes two bar "
+                 "sizes. Mixed: previous behaviour (1h + daily).")
+    with b2:
+        cl_prom = st.slider(
+            "Cluster sensitivity", 0.02, 0.25, core.VP_CLUSTER_PROMINENCE, 0.01,
+            help="Minimum prominence of a peak (share of the smoothed profile maximum). "
+                 "Lower = more, smaller clusters; higher = only the most marked ones.")
+    with b3:
+        cl_smooth = st.slider(
+            "Profile smoothing (rows)", 1, 15, core.VP_CLUSTER_SMOOTH, 2,
+            help="Moving average applied before looking for peaks. High values merge nearby clusters.")
+    with b4:
+        cl_min_share = st.slider(
+            "Show clusters with at least (% of volume)", 0, 25,
+            int(round(core.VP_CLUSTER_MIN_SHARE * 100)), 1,
+            help="Smaller clusters are left out of the chart and the table.") / 100
 
 
 # ============================================================
@@ -150,10 +203,15 @@ if run:
         try:
             with st.spinner(f"Downloading data and running the analysis for {inst['name']}..."):
                 res = core.analyze(inst, vp_days=vp_days, exp_days_long=exp_days_long,
-                                   layout=LAYOUTS[layout_label])
+                                   layout=LAYOUTS[layout_label], vp_bars=BARS[bars_label],
+                                   cluster_params=dict(prominence=cl_prom, smooth=cl_smooth,
+                                                       min_share=cl_min_share),
+                                   zoom_charts=False)  # lo zoom lo disegna l'app, con i suoi controlli
             for ch in res["charts"]:
                 ch["png"] = fig_to_png(ch.pop("fig"))
             st.session_state["result"] = res
+            st.session_state["result_id"] = st.session_state.get("result_id", 0) + 1
+            st.session_state["zoom_png"] = {}
             st.session_state["inst"] = inst
             st.session_state["exp_days_used"] = exp_days_long
         except Exception as e:
@@ -198,6 +256,54 @@ else:
         m4.metric("Spot used for GEX", f"{px['spot']:.2f}", help=px["spot_src"])
     m5.metric("Market state", res["state"], f"ref. expiry {res['ref_date']:%b %d}", delta_color="off")
 
+    # --- Controlli dello zoom: il grafico zoom si ridisegna dai dati gia' scaricati
+    rid = st.session_state.get("result_id", 0)
+    auto_win = {ch["tag"]: core.zoom_window(core.chart_gex(ch), ctx) for ch in res["charts"]}
+    strikes_all = np.concatenate([ch["by_strike"].index.values for ch in res["charts"]]) + px["basis"]
+    full_lo = float(min(edges[0], strikes_all.min(), ctx["price"]["Low"].min(), px["last"]))
+    full_hi = float(max(edges[-1], strikes_all.max(), ctx["price"]["High"].max(), px["last"]))
+    raw_step = (full_hi - full_lo) / 500
+    zstep = float(10 ** np.floor(np.log10(raw_step))) if raw_step > 0 else 0.01
+    ZMODES = ["GEX zone (auto)", "± % around last price", "Custom range"]
+    with st.expander("Price zoom (zoomed chart)", expanded=True):
+        z1, z2, z3, z4 = st.columns([1.6, 2.4, 1.3, 1.3])
+        with z1:
+            zmode = st.radio("Zoom window", ZMODES, key=f"zmode_{rid}",
+                             help="GEX zone: last price, gamma flip, call/put walls, magnet and the most "
+                                  "significant strikes, with a small margin. Each tab uses its own strikes.")
+        with z2:
+            if zmode == ZMODES[1]:
+                zpct = st.slider("± % around last price", 0.5, 20.0, 3.0, 0.25, key=f"zpct_{rid}") / 100
+            elif zmode == ZMODES[2]:
+                d_lo, d_hi = auto_win[res["charts"][-1]["tag"]]
+                zrange = st.slider("Price range", full_lo, full_hi,
+                                   (max(full_lo, d_lo), min(full_hi, d_hi)), zstep, key=f"zrange_{rid}")
+            else:
+                st.caption("The window adapts to each tab's GEX levels. Choose another mode to set it "
+                           "by hand.")
+        with z3:
+            zrenorm = st.checkbox("Rescale profile to the window", core.ZOOM_RENORM, key=f"zrn_{rid}",
+                                  help="On: the largest bar inside the window is full width, so the profile "
+                                       "near price is readable. Off: same scale as the full profile.")
+        with z4:
+            ztop = st.slider("Labelled GEX bars", 5, 40, core.ZOOM_TOP_N, 1, key=f"ztop_{rid}",
+                             help="Strikes with the largest |net GEX| inside the window, labelled with "
+                                  "strike and value.")
+
+    def zoom_png(ch):
+        if zmode == ZMODES[1]:
+            lo, hi = core.zoom_window(None, ctx, mode="pct", pct=zpct)
+        elif zmode == ZMODES[2]:
+            lo, hi = zrange
+        else:
+            lo, hi = core.zoom_window(core.chart_gex(ch), ctx, top_n=ztop)
+        key = (rid, ch["tag"], round(lo, 6), round(hi, 6), zrenorm, ztop)
+        cache = st.session_state.setdefault("zoom_png", {})
+        if key not in cache:
+            fig = core.render_chart(res, ch, zoom=dict(lo=lo, hi=hi, renorm=zrenorm, top_n=ztop))
+            cache[key] = fig_to_png(fig)
+        return cache[key]
+
     tabs = st.tabs([f"Nearest expiry ({res['charts'][0]['label'].split(', ')[1]})",
                     f"Expiries within {st.session_state.get('exp_days_used', '')} days "
                     f"({len(res['charts'][1]['exps'])}, weight 1/√(DTE+1))"])
@@ -214,16 +320,43 @@ else:
             k5.metric("Regime", ch["regime"],
                       f"net GEX {ch['by_strike']['net'].sum() / div:+.2f} $ {unit}/1%", delta_color="off")
 
-            st.image(ch["png"], width="stretch")
-            st.download_button("Download chart (PNG)", ch["png"],
-                               file_name=f"{name.lower()}_vp_gex_{ch['tag']}.png",
-                               mime="image/png", key=f"dl_{ch['tag']}")
+            v_zoom, v_full = st.tabs(["🔍 Zoom on price", "Full profile"])
+            with v_zoom:
+                zpng = zoom_png(ch)
+                st.image(zpng, width="stretch")
+                st.download_button("Download zoomed chart (PNG)", zpng,
+                                   file_name=f"{name.lower()}_vp_gex_{ch['tag']}_zoom.png",
+                                   mime="image/png", key=f"dlz_{ch['tag']}")
+            with v_full:
+                st.image(ch["png"], width="stretch")
+                st.download_button("Download chart (PNG)", ch["png"],
+                                   file_name=f"{name.lower()}_vp_gex_{ch['tag']}.png",
+                                   mime="image/png", key=f"dl_{ch['tag']}")
             st.caption("Expiries: " + ", ".join(e.strftime("%d %b %Y") for e in ch["exps"]))
 
             st.markdown("**Strikes with the largest GEX**")
             tbl = strike_table(ch, ctx)
             st.dataframe(tbl.style.format({c: "{:.2f}" for c in tbl.columns}),
                          hide_index=True, width="stretch")
+
+    shown = res.get("clusters_shown") or []
+    if shown:
+        st.markdown(f"**Volume clusters ({len(shown)})**")
+        ct = pd.DataFrame({
+            "Cluster": [f"C{i + 1}" for i in range(len(shown))],
+            "Lower tail": [c["va_low"] for c in shown],
+            "Local POC": [c["poc"] for c in shown],
+            "Upper tail": [c["va_high"] for c in shown],
+            "Range from": [c["price_min"] for c in shown],
+            "Range to": [c["price_max"] for c in shown],
+            "Volume share": [c["volume_share"] for c in shown],
+        }).iloc[::-1]  # prezzi piu' alti in alto, come nel grafico
+        fmt = {c: "{:.2f}" for c in ct.columns if c not in ("Cluster", "Volume share")}
+        fmt["Volume share"] = "{:.1%}"
+        st.dataframe(ct.style.format(fmt), hide_index=True, width="stretch")
+        n_all = len(res.get("clusters") or [])
+        if n_all > len(shown):
+            st.caption(f"{n_all - len(shown)} smaller cluster(s) below the display threshold are not shown.")
 
     with st.expander("Methodology notes"):
         fut_note = (
@@ -238,10 +371,22 @@ else:
             "approximation, also for American options).\n"
         )
         st.markdown(
-            f"- **Volume profile**: last {ctx['vp_days']} sessions ({ctx['vp_src']}), {core.VP_ROWS} rows; "
-            "hourly bars where available, daily bars for sessions older than the ~730 days of hourly "
-            "history Yahoo Finance provides (or when hourly data are missing). Each bar's volume is "
-            "split across the rows it spans. 70% value area around the POC.\n"
+            f"- **Volume profile**: last {ctx['vp_days']} sessions ({ctx['vp_src']}), {core.VP_ROWS} rows. "
+            "In Auto mode the profile uses 5-minute bars up to 20 sessions, 15-minute bars up to 40 and "
+            "hourly bars beyond (Yahoo Finance keeps 60 days of 5m/15m and ~730 days of 1h history); if a "
+            "bar size doesn't cover almost all sessions the next one is used, down to daily bars. "
+            "With one session the price panel is hidden. Each bar's volume is "
+            "spread over the rows it spans in proportion to the part of its range in each row "
+            "(uniform volume within the bar), so every bar counts exactly its volume. "
+            "70% value area around the POC.\n"
+            "- **Volume clusters**: peaks of the smoothed profile; boundaries at the low-volume valleys "
+            "between peaks; for each cluster the tails are the "
+            f"{core.VP_CLUSTER_LOWER:.0%} and {core.VP_CLUSTER_UPPER:.0%} percentiles of its own "
+            "cumulative volume, with its local POC and share of total volume. The valleys between "
+            "clusters are low-volume nodes where price tends to move faster.\n"
+            "- **Zoomed chart**: same data, narrower price axis. Levels outside the window are listed on "
+            "the edge with ▲/▼. The price panel shows the last "
+            f"{core.ZOOM_PRICE_SESSIONS} sessions; GEX bars are scaled to the largest bar in the window.\n"
             "- **GEX**: open interest and implied volatility from Massive; gamma recomputed at the current "
             "spot; dealer long call / short put convention; values in $ per 1% move.\n"
             "- **Expiries**: until 4:00 pm ET the reference is today's expiry, afterwards the next one "
