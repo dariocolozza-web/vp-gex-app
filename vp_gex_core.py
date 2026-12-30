@@ -8,7 +8,9 @@
 #  set_api_key() oppure con la variabile d'ambiente MASSIVE_API_KEY.
 # -----------------------------------------------------------------------------
 #  - Volume profile: yfinance, serie continua NON aggiustata per i future (prezzi
-#    realmente scambiati, come ES1!/NQ1! su TradingView), barre 1h (fallback daily,
+#    realmente scambiati, come ES1!/NQ1! su TradingView). Tutte le chiamate a yfinance
+#    usano auto_adjust=False (niente aggiustamento per dividendi; gli split restano
+#    aggiustati da Yahoo). Barre 5m/15m/1h (fallback daily,
 #    senza mescolare le due granularita' salvo VP_BARS = "mixed").
 #    200 righe; il volume di ogni barra e' ripartito tra le righe in proporzione
 #    al tratto del suo range che cade in ciascuna; POC al centro del plateau in
@@ -101,6 +103,9 @@ ZOOM_PAD = 0.06            # zoom automatico: margine sopra e sotto (quota dell'
 ET = ZoneInfo("America/New_York")
 SESSION_OPEN = time(9, 30)
 SESSION_CLOSE = time(16, 0)
+# Roll dei future: salto del rapporto future/indice oltre questa quota = cambio di contratto
+ROLL_JUMP_PCT = 0.0025
+ROLL_WINDOW_DAYS = 8       # avviso "settimana del roll" da 8 giorni prima della scadenza trimestrale
 
 
 def set_api_key(key):
@@ -279,12 +284,12 @@ def load_daily(ticker, period="1y"):
 
 def load_intraday(ticker):
     """Barre 1m degli ultimi giorni, comprese le fasce pre/after market per le azioni."""
-    h = yf.Ticker(ticker).history(period="5d", interval="1m", prepost=True)
+    h = yf.Ticker(ticker).history(period="5d", interval="1m", prepost=True, auto_adjust=False)
     return h if h.empty else _to_et(h)
 
 
 def load_live_yf(ticker):
-    h = yf.Ticker(ticker).history(period="1d", interval="1m")
+    h = yf.Ticker(ticker).history(period="1d", interval="1m", auto_adjust=False)
     return float(h["Close"].iloc[-1]) if not h.empty else np.nan
 
 
@@ -297,7 +302,7 @@ def load_hourly(ticker, days=180, interval="1h"):
     days = int(min(days, INTRADAY_MAX_DAYS.get(interval, HOURLY_MAX_DAYS)))
     start = (datetime.now(ET) - timedelta(days=days)).date()
     try:
-        h = yf.Ticker(ticker).history(start=start.isoformat(), interval=interval)
+        h = yf.Ticker(ticker).history(start=start.isoformat(), interval=interval, auto_adjust=False)
     except Exception as e:
         print(f"[yfinance] barre {interval} {ticker} non disponibili ({e})")
         return pd.DataFrame()
@@ -715,10 +720,19 @@ def fmt_strike(k):
     return f"{k:.0f}" if abs(k - round(k)) < 1e-9 else f"{k:.1f}"
 
 
+def to_px(k, ctx):
+    """
+    Livello dell'indice (strike, flip, wall...) nel prezzo del grafico. Per i future
+    K * F/S, con F/S misurato nello stesso istante (proporzionale: il future vale
+    indice x fattore di carry); per azioni/ETF il livello resta invariato.
+    """
+    return k * ctx.get("ratio", 1.0)
+
+
 def fmt_level(k, ctx):
     """Livello GEX: 'SPX 6700 | ES 6725' per i future, solo il prezzo per azioni/ETF."""
     if ctx["is_future"]:
-        return f"{ctx['under']} {k:.0f} | {ctx['name']} {k + ctx['basis']:.0f}"
+        return f"{ctx['under']} {k:.0f} | {ctx['name']} {to_px(k, ctx):.0f}"
     return fmt_strike(k)
 
 
@@ -771,7 +785,7 @@ def _plot_price(axp, price, last):
 def zoom_window(gex, ctx, top_n=None, mode="auto", pct=None, lo=None, hi=None):
     """
     Finestra di prezzo (lo, hi) per il grafico zoom, in prezzi del grafico (per i future
-    gli strike sono gia' traslati con il basis).
+    gli strike sono gia' convertiti con to_px).
       mode="auto": zona GEX = ultimo prezzo, gamma flip, call/put wall, magnet e i top_n
                    strike con |net GEX| maggiore; ampiezza minima ZOOM_MIN_SPAN del prezzo,
                    margine ZOOM_PAD;
@@ -784,11 +798,10 @@ def zoom_window(gex, ctx, top_n=None, mode="auto", pct=None, lo=None, hi=None):
     if mode == "range":
         return (min(lo, hi), max(lo, hi))
     by_strike, flip, call_wall, put_wall, magnet, _ = gex
-    basis = ctx["basis"]
     top_n = ZOOM_TOP_N if top_n is None else top_n
     top = by_strike["net"].abs().sort_values(ascending=False).index[:top_n]
-    ys = [last] + [float(k) + basis for k in top]
-    ys += [v + basis for v in (flip, call_wall, put_wall, magnet[0]) if not np.isnan(v)]
+    ys = [last] + [to_px(float(k), ctx) for k in top]
+    ys += [to_px(v, ctx) for v in (flip, call_wall, put_wall, magnet[0]) if not np.isnan(v)]
     y_lo, y_hi = min(ys), max(ys)
     span = y_hi - y_lo
     min_span = last * ZOOM_MIN_SPAN
@@ -881,7 +894,7 @@ def make_chart(vp, gex, ctx, label, exps, layout=None, zoom=None):
     # --- GEX (asse x superiore). Overlay: barre centrate nel grafico, larghe al massimo
     #     GEX_OVERLAY_WIDTH della larghezza complessiva (meta' per lato)
     ax2 = ax.twiny()
-    strikes_px = by_strike.index.values + basis
+    strikes_px = to_px(by_strike.index.values, ctx)
     div, unit = gex_unit(by_strike["net"].values)
     g = by_strike["net"].values / div
     g_in = g[(strikes_px >= z_lo) & (strikes_px <= z_hi)] if zoom else g  # zoom: scala sulla finestra
@@ -922,9 +935,9 @@ def make_chart(vp, gex, ctx, label, exps, layout=None, zoom=None):
         vis = by_strike[(strikes_px >= z_lo) & (strikes_px <= z_hi)]
         for k in vis["net"].abs().sort_values(ascending=False).index[:z_top]:
             v = by_strike.loc[k, "net"] / div
-            ks = (f"{k:.0f} | {k + basis:.0f}" if ctx["is_future"] else fmt_strike(k))
+            ks = (f"{k:.0f} | {to_px(k, ctx):.0f}" if ctx["is_future"] else fmt_strike(k))
             c = "darkgreen" if v >= 0 else "darkred"
-            ax2.text(v + (1 if v >= 0 else -1) * gmax * 0.02, k + basis, f"{ks}   {v:+.2f}",
+            ax2.text(v + (1 if v >= 0 else -1) * gmax * 0.02, to_px(k, ctx), f"{ks}   {v:+.2f}",
                      fontsize=7.5, ha="left" if v >= 0 else "right", va="center", color=c,
                      fontweight="bold",
                      bbox=dict(facecolor="white", edgecolor="none", alpha=0.7, pad=0.4))
@@ -941,9 +954,9 @@ def make_chart(vp, gex, ctx, label, exps, layout=None, zoom=None):
                 break
         for k in top:
             v = by_strike.loc[k, "net"] / div
-            txt = (f"{k:.0f} | {k + basis:.0f}" if ctx["is_future"] else fmt_strike(k))
+            txt = (f"{k:.0f} | {to_px(k, ctx):.0f}" if ctx["is_future"] else fmt_strike(k))
             c = "darkgreen" if v >= 0 else "darkred"
-            ax2.text(v + np.sign(v) * gmax * 0.02, k + basis, txt, fontsize=7.5,
+            ax2.text(v + np.sign(v) * gmax * 0.02, to_px(k, ctx), txt, fontsize=7.5,
                      ha="left" if v >= 0 else "right", va="center", color=c,
                      bbox=dict(facecolor="white", edgecolor="none", alpha=0.6, pad=0.5) if overlay else None)
 
@@ -978,20 +991,20 @@ def make_chart(vp, gex, ctx, label, exps, layout=None, zoom=None):
         (f"VAL {val:.2f}", val, "dimgray", "--", 1.2),
     ]
     if not np.isnan(flip):
-        flip_txt = (f"{under} {flip:.0f} | {name} {flip + basis:.0f}" if ctx["is_future"]
+        flip_txt = (f"{under} {flip:.0f} | {name} {to_px(flip, ctx):.0f}" if ctx["is_future"]
                     else f"{flip:.2f}")
-        levels.append((f"Gamma flip {flip_txt}", flip + basis, "purple", "--", 2.0))
+        levels.append((f"Gamma flip {flip_txt}", to_px(flip, ctx), "purple", "--", 2.0))
     if not np.isnan(call_wall):
         levels.append((f"Call wall {fmt_level(call_wall, ctx)}",
-                       call_wall + basis, "green", ":", 2.2))
+                       to_px(call_wall, ctx), "green", ":", 2.2))
     if not np.isnan(put_wall):
         levels.append((f"Put wall {fmt_level(put_wall, ctx)}",
-                       put_wall + basis, "red", ":", 2.2))
+                       to_px(put_wall, ctx), "red", ":", 2.2))
     mk, msign = magnet
     if not np.isnan(mk):
         tag = "+, pin" if msign > 0 else "-, accelerator"
         levels.append((f"Gamma magnet ({tag}) {fmt_level(mk, ctx)}",
-                       mk + basis, "darkgreen" if msign > 0 else "darkred", "-.", 2.6))
+                       to_px(mk, ctx), "darkgreen" if msign > 0 else "darkred", "-.", 2.6))
 
     for _, y, c, ls, lw in levels:
         if overlay:
@@ -1061,7 +1074,8 @@ def make_chart(vp, gex, ctx, label, exps, layout=None, zoom=None):
     else:
         fig.suptitle(title, fontsize=13, y=0.975)
     if ctx["is_future"]:
-        line2 = (f"Basis {name}-{under}: {basis:+.2f} ({ctx['basis_src']})  |  ")
+        line2 = (f"Basis {name}-{under}: {basis:+.2f}, {name}/{under} {ctx.get('ratio', 1.0):.5f} "
+                 f"({ctx['basis_src']})\n")
         series = f"{ctx['vp_ticker']} continuous, unadjusted  |  Strike labels: {under} | {name}"
     else:
         line2 = ""
@@ -1075,32 +1089,125 @@ def make_chart(vp, gex, ctx, label, exps, layout=None, zoom=None):
             f"Price series: {series}")
     fig.text(0.055 if axp is not None else 0.08, 0.02, info, fontsize=8.5, family="monospace",
              va="bottom")
+    if ctx.get("roll_short"):
+        # piu' spazio in basso e avviso breve sopra le note (il testo completo e' nella didascalia/app)
+        fig.subplots_adjust(bottom=0.175)
+        fig.text(0.055 if axp is not None else 0.08, 0.085, "\u26a0 " + ctx["roll_short"], fontsize=9.5,
+                 color="darkred", fontweight="bold", va="bottom")
     return fig
 
 
 # =============================
 #  ANALISI DI UNO STRUMENTO
 # =============================
-def spot_and_basis(inst, daily, state, last_session):
+def _third_friday(y, m):
+    d = date(y, m, 15)
+    return d + timedelta(days=(4 - d.weekday()) % 7)
+
+
+def _cash_ratios(fut_1m, idx_1m):
+    """Rapporto future/indice sui minuti comuni della seduta cash (09:30-16:00 ET)."""
+    if fut_1m is None or idx_1m is None or fut_1m.empty or idx_1m.empty:
+        return pd.Series(dtype=float)
+    common = fut_1m.index.intersection(idx_1m.index)
+    common = common[(common.time >= SESSION_OPEN) & (common.time < SESSION_CLOSE)]
+    if not len(common):
+        return pd.Series(dtype=float)
+    r = fut_1m.loc[common, "Close"] / idx_1m.loc[common, "Close"]
+    return r[np.isfinite(r) & (r > 0)]
+
+
+def roll_check(inst, fut_1m, ratios, state, last_session, now_et):
     """
-    Future: basis future - indice su prezzi sincronizzati (live in sessione, chiusure
-    delle 16:00 fuori sessione) e spot dell'indice implicito dal future live.
+    Avviso sul roll del contratto continuo (ES=F, NQ=F), dai dati e dal calendario:
+      - salto del rapporto future/indice fra le sedute degli ultimi giorni (mediana
+        dei minuti cash di ciascuna seduta) oltre ROLL_JUMP_PCT: Yahoo ha cambiato contratto;
+      - fuori seduta: salto oltre ROLL_JUMP_PCT fra due barre da 1 minuto del future
+        dopo la chiusura delle 16:00 usata per il basis (possibile cambio di contratto
+        dopo la chiusura: il basis mescolerebbe due contratti);
+      - settimana del roll (ROLL_WINDOW_DAYS prima della scadenza trimestrale).
+    Restituisce (testo completo, testo breve per il grafico); ("", "") se nulla da segnalare.
+    """
+    name = inst["name"]
+    msgs = []
+    if len(ratios):
+        by_day = ratios.groupby(ratios.index.date).median()
+        jumps = by_day.pct_change().abs()
+        hit = jumps[jumps > ROLL_JUMP_PCT]
+        if len(hit):
+            d = hit.index[-1]
+            msgs.append((f"{inst['vp_ticker']} changed contract around {d:%b %d} "
+                         f"(future/{inst['under']} ratio jumped {jumps[d]:.2%}): volume profile sessions "
+                         f"before that date are on the previous contract",
+                         f"Contract roll on {d:%b %d}: profile before it is on the previous contract"))
+    if state != "cash session open" and fut_1m is not None and not fut_1m.empty:
+        close_ts = datetime.combine(last_session, SESSION_CLOSE, tzinfo=ET)
+        after = fut_1m[fut_1m.index >= close_ts - timedelta(minutes=1)]["Close"]
+        if len(after) > 1:
+            j = after.pct_change().abs()
+            if j.max() > ROLL_JUMP_PCT:
+                msgs.append((f"{inst['vp_ticker']} jumped {j.max():.2%} in one minute at "
+                             f"{j.idxmax():%b %d %H:%M} ET, after the close used for the basis: if it is a "
+                             f"contract switch, GEX levels are off by the roll gap",
+                             f"Possible contract switch after the close ({j.max():.2%} at "
+                             f"{j.idxmax():%H:%M}): GEX levels may be off"))
+    if not msgs:
+        today = now_et.date()
+        for y, m in ((today.year, mm) for mm in (3, 6, 9, 12)):
+            exp = _third_friday(y, m)
+            if exp - timedelta(days=ROLL_WINDOW_DAYS) <= today <= exp:
+                msgs.append((f"Roll week ({name} {exp:%b %d} expiry): Yahoo may switch {inst['vp_ticker']} "
+                             f"to the next contract; check the basis",
+                             f"Roll week ({exp:%b %d} expiry): {inst['vp_ticker']} may switch contract, "
+                             f"check the basis"))
+                break
+    return "  |  ".join(m[0] for m in msgs), (msgs[0][1] if msgs else "")
+
+
+def spot_and_basis(inst, daily, state, last_session, now_et=None):
+    """
+    Future: rapporto future/indice F/S misurato nello STESSO minuto e spot dell'indice.
+      - In seduta cash: F/S sull'ultimo minuto comune delle barre da 1 minuto di future
+        e indice (yfinance), cosi' un ritardo dei dati del future non entra nel basis;
+        spot = indice live (Massive, poi yfinance). Senza minuti comuni: future e indice
+        live (possono non essere dello stesso istante; lo dice basis_src).
+      - Fuori seduta: chiusure delle 16:00 di future e indice dell'ultima seduta;
+        spot = future live / (F/S).
+    I livelli dell'indice vanno sul future con to_px: K * F/S. basis = F - S allo spot attuale.
     Azioni/ETF: nessun basis, spot = ultimo prezzo (anche pre/after market).
     """
+    now_et = now_et or datetime.now(ET)
     intr = load_intraday(inst["vp_ticker"])
     last = float(intr["Close"].iloc[-1]) if not intr.empty else float(daily["Close"].iloc[-1])
 
     if not inst["is_future"]:
-        return dict(last=last, basis=0.0, spot=last,
+        return dict(last=last, basis=0.0, ratio=1.0, spot=last, roll_warning="", roll_short="",
                     spot_src="last trade incl. extended hours", basis_src="")
+
+    try:
+        idx_1m = load_intraday(inst["under_yf"])
+    except Exception as e:
+        print(f"[basis {inst['name']}] barre 1m di {inst['under_yf']} non disponibili ({e})")
+        idx_1m = pd.DataFrame()
+    ratios = _cash_ratios(intr, idx_1m)
+    roll_warning, roll_short = roll_check(inst, intr, ratios, state, last_session, now_et)
 
     if state == "cash session open":
         live = massive_index_live(inst["opt_underlying"])
         src = "Massive"
         if np.isnan(live):
             live, src = load_live_yf(inst["under_yf"]), "yfinance"
-        return dict(last=last, basis=last - live, spot=live,
-                    spot_src=f"{inst['under']} live {src}", basis_src=f"live {inst['name']} and {inst['under']}")
+        today_r = ratios[ratios.index.date == now_et.date()]
+        if len(today_r):
+            t = today_r.index[-1]
+            ratio = float(today_r.iloc[-1])
+            basis_src = f"{inst['name']} and {inst['under']} 1-min closes of {t:%H:%M} ET (same minute)"
+        else:
+            ratio = last / live
+            basis_src = f"live {inst['name']} and {inst['under']} (not the same minute)"
+        return dict(last=last, ratio=ratio, basis=live * (ratio - 1), spot=live,
+                    spot_src=f"{inst['under']} live {src}", basis_src=basis_src,
+                    roll_warning=roll_warning, roll_short=roll_short)
 
     close16 = np.nan
     if not intr.empty:
@@ -1110,10 +1217,12 @@ def spot_and_basis(inst, daily, state, last_session):
     if np.isnan(close16):
         close16 = float(daily.loc[pd.Timestamp(last_session), "Close"])
     under_close = float(load_daily(inst["under_yf"]).loc[pd.Timestamp(last_session), "Close"])
-    basis = close16 - under_close
-    return dict(last=last, basis=basis, spot=last - basis,
+    ratio = close16 / under_close
+    spot = last / ratio
+    return dict(last=last, ratio=ratio, basis=last - spot, spot=spot,
                 spot_src=f"{inst['under']} implied from live {inst['name']}",
-                basis_src=f"4:00 pm closes of {last_session:%Y-%m-%d}")
+                basis_src=f"4:00 pm closes of {last_session:%Y-%m-%d}",
+                roll_warning=roll_warning, roll_short=roll_short)
 
 
 def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, layout=None,
@@ -1155,7 +1264,7 @@ def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, l
     min_share = cp.pop("min_share", None)
     clusters = detect_volume_clusters(edges, vol, **cp)
     shown = main_clusters(clusters, min_share)
-    px = spot_and_basis(inst, daily, state, last_session)
+    px = spot_and_basis(inst, daily, state, last_session, now)
 
     chain = prepare_chain(fetch_chain(inst, px["spot"], ref_date), inst, now)
     exps_all = sorted(chain["expiration"].unique())
@@ -1201,7 +1310,9 @@ def analyze(inst, now=None, vp_days=None, n_exp_long=None, exp_days_long=None, l
                    f"Expiries: {', '.join(e.strftime('%b %d') for e in exps)}\n"
                    f"{name} {px['last']:.2f}"
                    + (f" | basis {basis:+.2f}" if inst["is_future"] else "") + "\n"
-                   f"POC {poc:.2f} | VA {val:.2f} - {vah:.2f}\n"
+                   + (f"WARNING: possible {name} contract roll, see the chart\n"
+                      if px.get("roll_warning") else "")
+                   + f"POC {poc:.2f} | VA {val:.2f} - {vah:.2f}\n"
                    + (f"Volume clusters:\n{cluster_txt}" if cluster_txt else "")
                    + f"Gamma flip: {fmt(flip)}\n"
                    f"Call wall: {fmt(cw)}\n"

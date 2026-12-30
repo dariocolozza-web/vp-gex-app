@@ -185,7 +185,7 @@ def strike_table(ch, ctx, top=15):
     t = bs.loc[bs["net"].abs().sort_values(ascending=False).index[:top]].copy()
     out = pd.DataFrame({f"Strike {ctx['under']}": t.index.values})
     if ctx["is_future"]:
-        out[f"{ctx['name']} level"] = t.index.values + ctx["basis"]
+        out[f"{ctx['name']} level"] = core.to_px(t.index.values, ctx)
     out[f"Call GEX ($ {unit})"] = t["call"].values / div
     out[f"Put GEX ($ {unit})"] = t["put"].values / div
     out[f"Net GEX ($ {unit})"] = t["net"].values / div
@@ -237,7 +237,7 @@ else:
         if x is None or (isinstance(x, float) and np.isnan(x)):
             return "n/a"
         if inst["is_future"]:
-            return f"{x + px['basis']:.2f}"
+            return f"{core.to_px(x, ctx):.2f}"
         return f"{x:.2f}"
 
     def lvl_help(x):
@@ -251,15 +251,19 @@ else:
     m2.metric("POC", f"{poc:.2f}", f"price {px['last'] - poc:+.2f} vs POC", delta_color="off")
     m3.metric("Value Area (70%)", f"{val:.2f} – {vah:.2f}")
     if inst["is_future"]:
-        m4.metric(f"Basis {name}-{under}", f"{px['basis']:+.2f}", help=px["basis_src"])
+        m4.metric(f"Basis {name}-{under}", f"{px['basis']:+.2f}",
+                  f"{name}/{under} {px.get('ratio', 1.0):.5f}", delta_color="off",
+                  help=px["basis_src"])
     else:
         m4.metric("Spot used for GEX", f"{px['spot']:.2f}", help=px["spot_src"])
     m5.metric("Market state", res["state"], f"ref. expiry {res['ref_date']:%b %d}", delta_color="off")
+    if px.get("roll_warning"):
+        st.warning("⚠ " + px["roll_warning"])
 
     # --- Controlli dello zoom: il grafico zoom si ridisegna dai dati gia' scaricati
     rid = st.session_state.get("result_id", 0)
     auto_win = {ch["tag"]: core.zoom_window(core.chart_gex(ch), ctx) for ch in res["charts"]}
-    strikes_all = np.concatenate([ch["by_strike"].index.values for ch in res["charts"]]) + px["basis"]
+    strikes_all = core.to_px(np.concatenate([ch["by_strike"].index.values for ch in res["charts"]]), ctx)
     full_lo = float(min(edges[0], strikes_all.min(), ctx["price"]["Low"].min(), px["last"]))
     full_hi = float(max(edges[-1], strikes_all.max(), ctx["price"]["High"].max(), px["last"]))
     raw_step = (full_hi - full_lo) / 500
@@ -361,8 +365,10 @@ else:
     with st.expander("Methodology notes"):
         fut_note = (
             f"- **Futures**: the volume profile uses the unadjusted continuous series `{inst['vp_ticker']}` "
-            f"(prices actually traded, as on TradingView). {under} strikes are mapped onto the future with "
-            f"the {name}−{under} basis: live prices during the cash session, 4:00 pm closes outside it. "
+            f"(prices actually traded, as on TradingView). {under} strikes are mapped onto the future "
+            f"proportionally, K × {name}/{under}, with the ratio measured at the same minute: 1-minute "
+            f"closes of both during the cash session (so a delay in the futures feed does not enter the "
+            f"basis), 4:00 pm closes outside it. A warning appears when the continuous contract rolls. "
             f"In the weeks after a quarterly roll, the older part of the profile can be offset by a few "
             f"tens of points versus the current contract.\n"
             if inst["is_future"] else
