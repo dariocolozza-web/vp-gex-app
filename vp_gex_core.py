@@ -1348,6 +1348,32 @@ def chart_gex(ch):
     return ch["by_strike"], ch["flip"], ch["call_wall"], ch["put_wall"], ch["magnet"], ch["regime"]
 
 
+def wall_warnings(ch, ctx):
+    """
+    Avvisi quando un wall non si presta alla lettura abituale (call wall = resistenza,
+    put wall = supporto): wall dal lato opposto dello spot, oppure net GEX di segno
+    contrario sullo stesso strike.
+    """
+    spot = ctx["spot"]
+    div, unit = ch["unit"]
+    out = []
+    for label, k, side, role in (("Call wall", ch["call_wall"], 1, "resistance"),
+                                 ("Put wall", ch["put_wall"], -1, "support")):
+        if np.isnan(k):
+            continue
+        net = float(ch["by_strike"].loc[k, "net"])
+        why = []
+        if (k - spot) * side < 0:
+            why.append(f"is {'below' if side > 0 else 'above'} the current price")
+        if net * side < 0:
+            why.append(f"has {'negative' if side > 0 else 'positive'} net GEX "
+                       f"({net / div:+.2f} {unit} USD/1%)")
+        if why:
+            out.append(f"{label} ({fmt_level(k, ctx)}) {' and '.join(why)}: "
+                       f"do not read it as plain {role}.")
+    return out
+
+
 def render_chart(res, ch, layout=None, zoom="same"):
     """
     Ridisegna un grafico dai risultati di analyze() senza riscaricare nulla (per lo zoom

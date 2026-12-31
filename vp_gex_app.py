@@ -102,13 +102,26 @@ with c3:
                         help=f"Type the number of sessions ({core.VP_MIN_DAYS}-{core.VP_MAX_DAYS}); "
                              "the slider follows.")
 vp_days = int(st.session_state["vp_days_sl"])
+
+# Giorni di scadenze: finche' l'utente non li cambia vale il default dello strumento;
+# dal primo cambio in poi il valore scelto resta anche passando a un altro strumento.
+if not st.session_state.get("exp_days_touched") and st.session_state.get("exp_days_kind") != kind:
+    st.session_state["exp_days_num"] = core.make_instrument(kind, "X")["exp_days_long"]
+    st.session_state["exp_days_kind"] = kind
+
+
+def _exp_days_changed():
+    st.session_state["exp_days_touched"] = True
+
+
 with c5:
     exp_days_long = st.number_input(
-        "Expiries within (days)", 1, core.MAX_EXP_DAYS,
-        core.make_instrument(kind, "X")["exp_days_long"], 1, key=f"expdays_{kind}",
+        "Expiries within (days)", 1, core.MAX_EXP_DAYS, step=1, key="exp_days_num",
+        on_change=_exp_days_changed,
         help="Second chart: sums all expiries within this number of calendar days "
              f"(max {core.MAX_EXP_DAYS}), weighted 1/√(DTE+1). "
-             "More days = more data to download and a slower analysis.")
+             "More days = more data to download and a slower analysis. "
+             "Once changed, your value is kept when you switch instrument.")
 with c4:
     st.write("")
     st.write("")
@@ -246,10 +259,11 @@ else:
         return None
 
     st.subheader(f"{name} — {ctx['now'].strftime('%Y-%m-%d %H:%M')} ET")
-    m1, m2, m3, m4, m5 = st.columns(5)
+    m1, m2, m3a, m3b, m4, m5 = st.columns(6)
     m1.metric(f"Last {name}", f"{px['last']:.2f}")
     m2.metric("POC", f"{poc:.2f}", f"price {px['last'] - poc:+.2f} vs POC", delta_color="off")
-    m3.metric("Value Area (70%)", f"{val:.2f} – {vah:.2f}")
+    m3a.metric("VAL", f"{val:.2f}", help="Value Area Low: lower edge of the 70% value area.")
+    m3b.metric("VAH", f"{vah:.2f}", help="Value Area High: upper edge of the 70% value area.")
     if inst["is_future"]:
         m4.metric(f"Basis {name}-{under}", f"{px['basis']:+.2f}",
                   f"{name}/{under} {px.get('ratio', 1.0):.5f}", delta_color="off",
@@ -323,6 +337,9 @@ else:
             div, unit = ch["unit"]
             k5.metric("Regime", ch["regime"],
                       f"net GEX {ch['by_strike']['net'].sum() / div:+.2f} $ {unit}/1%", delta_color="off")
+
+            for note in core.wall_warnings(ch, ctx):
+                st.warning("⚠ " + note)
 
             v_zoom, v_full = st.tabs(["🔍 Zoom on price", "Full profile"])
             with v_zoom:
